@@ -5,6 +5,11 @@ All notable changes to whisper-wazuh. The format loosely follows
 
 ## [Unreleased]
 
+### Documentation
+
+- The installation guide and the README recommend a dedicated API key for the integration, kept in
+  the key file.
+
 ## [1.2.2] — 2026-11-13
 
 ### Fixed

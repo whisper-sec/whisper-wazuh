@@ -99,6 +99,12 @@ and the [on-demand CLI](#the-on-demand-cli), which read your tenant's private da
 compare tiers, see [whisper.security/pricing](https://www.whisper.security/pricing).
 
 The key is a per-organization secret — **you supply your own**, it never ships with the integration.
+
+**Use a dedicated key for this integration.** Create one on the
+[API keys page](https://console.whisper.security/api-keys) and use it only here, kept in the key
+file below. Usage is then reported per integration, and you can revoke or rotate the key without
+touching anything else that uses your account.
+
 When present, every tier resolves it in this order:
 
 ```
