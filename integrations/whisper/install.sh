@@ -1,5 +1,6 @@
 #!/bin/sh
 # install.sh — install the custom-whisper integration on a Wazuh manager (4.x).
+# A Wazuh 5.x manager is detected and refused before anything is changed.
 #
 # Run AS ROOT on the manager (package-based VM or inside the manager container).
 # Every step below was verified by hand on wazuh/wazuh-manager:4.14.5 before being
@@ -43,6 +44,9 @@
 set -u
 
 WAZUH_PATH="${WAZUH_PATH:-/var/ossec}"
+# The Wazuh 5.x manager installs here, not under /var/ossec. A variable so a test can fake it.
+WAZUH5_PATH="${WAZUH5_PATH:-/var/wazuh-manager}"
+WAZUH5_DOC_URL="https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/wazuh-5.md"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 OSSEC_CONF="$WAZUH_PATH/etc/ossec.conf"
 KEY_FILE="$WAZUH_PATH/etc/whisper.key"
@@ -105,6 +109,11 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- preconditions -----------------------------------------------------------------
+# A 5.x manager is refused first, whether or not wazuh-control is present: a 5.x agent on the
+# same host installs /var/ossec/bin/wazuh-control and would pass for a 4.x manager below.
+if [ -e "$WAZUH5_PATH/bin/wazuh-manager-control" ]; then
+    fail "this host runs a Wazuh 5.x manager ($WAZUH5_PATH). This bundle supports Wazuh 4.x only; nothing was changed. See $WAZUH5_DOC_URL"
+fi
 [ "$(id -u)" = "0" ] || fail "must run as root (owns $WAZUH_PATH files)"
 [ -x "$WAZUH_PATH/bin/wazuh-control" ] || fail "wazuh-control not found under $WAZUH_PATH"
 [ -f "$OSSEC_CONF" ] || fail "$OSSEC_CONF not found"
@@ -120,7 +129,7 @@ mkdir -p "$WAZUH_PATH/tmp" || fail "cannot create $WAZUH_PATH/tmp"
 
 # Loop guard: the trigger filter must never watch a group the enrichment alerts carry
 # (mapping section 8; the emitted rules sit in whisper,whisper_enrichment,whisper_<verdict>).
-EMITTED_GROUPS="whisper whisper_enrichment whisper_known_bad whisper_suspicious whisper_known_good whisper_unknown whisper_c2"
+EMITTED_GROUPS="whisper whisper_enrichment whisper_known_bad whisper_suspicious whisper_known_good whisper_unknown whisper_c2 whisper_new_domain whisper_threat_actor whisper_known_exploited whisper_vulnerability"
 # With --logs, the agent-activity rules emit these groups too — an enrichment trigger on any of
 # them would cross-fire the keyed log-source alerts back into enrichment, so forbid them as well.
 [ "$LOGS_MODE" = "1" ] && EMITTED_GROUPS="$EMITTED_GROUPS whisper_agent_activity whisper_agent_dns whisper_agent_refused whisper_agent_conn whisper_agent_alloc whisper_agent_gap"
@@ -326,7 +335,7 @@ while [ $tries -lt 15 ]; do
             fi
         fi
         if grep -q "$PLACEHOLDER" "$KEY_FILE" 2>/dev/null; then
-            log "NOTE: $KEY_FILE still holds the placeholder — enrichment will fail auth until you put a real key in it (640 root:wazuh)"
+            log "NOTE: $KEY_FILE holds no API key yet. Unless the manager has WHISPER_API_KEY set, enrichment runs without one: 100 queries an hour, 500 a day. For steady use put a key in the file (640 root:wazuh)"
         fi
         exit 0
     fi
