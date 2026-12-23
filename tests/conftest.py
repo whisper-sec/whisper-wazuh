@@ -4,9 +4,11 @@ The shipped script keeps Wazuh's `<name>.py` naming convention, which is not
 importable directly — load it via importlib once per session.
 """
 
+import http.server
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -58,7 +60,16 @@ def wi(whisper_module, tmp_path, monkeypatch):
     # resolve_api_key reads whisper_client.KEY_FILE at call time — isolate it into tmp so a
     # main()-driven test never reads a developer's real /var/ossec/etc/whisper.key.
     monkeypatch.setattr(whisper_client, 'KEY_FILE', str(tmp_path / 'whisper.key'))
-    for var in ('WHISPER_API_KEY', 'WHISPER_API_URL', 'WHISPER_DEDUP_TTL', 'WHISPER_DEDUP_SCOPE'):
+    for var in (
+        'WHISPER_API_KEY',
+        'WHISPER_API_URL',
+        'WHISPER_DEDUP_TTL',
+        'WHISPER_DEDUP_SCOPE',
+        'WHISPER_DEADLINE',
+        'WHISPER_MAX_IOCS',
+        'WHISPER_EXTRA_ENRICHMENTS',
+        'WHISPER_EXCLUDE_DOMAINS',
+    ):
         monkeypatch.delenv(var, raising=False)
 
     # Hard no-network guard: the unit tier must never reach the live API. execute_query lives
@@ -114,6 +125,72 @@ def wc(tmp_path, monkeypatch):
     monkeypatch.setattr(whisper_client, '_http_post', _no_network)
     monkeypatch.setattr(whisper_client, 'log_api', lambda url, ms: None)
     return whisper_client
+
+
+@pytest.fixture(scope='session')
+def _shipped_http_post():
+    """whisper_client._http_post itself, taken before any fixture puts a guard in its place."""
+    import whisper_client
+
+    return whisper_client._http_post
+
+
+@pytest.fixture()
+def opened(_shipped_http_post, monkeypatch):
+    """The shipped _http_post with urllib's last step replaced: the list of requests that would have
+    left this process. Every one is answered with zero rows. Ask for it after `wi` or `wc`."""
+    import io
+    import urllib.request
+    from types import SimpleNamespace
+
+    import whisper_client
+
+    class Answer(io.BytesIO):
+        status, headers, length = 200, {}, 0
+
+    requests = []
+
+    def fake_open(self, request, timeout=None):
+        requests.append(SimpleNamespace(url=request.full_url, headers=dict(request.header_items())))
+        return Answer(b'{"rows": []}')
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, 'open', fake_open)
+    monkeypatch.setattr(whisper_client, '_http_post', _shipped_http_post)
+    return requests
+
+
+@pytest.fixture()
+def local_api(_shipped_http_post, monkeypatch):
+    """The shipped _http_post against a server on 127.0.0.1, for what only real sockets show. Set
+    `answer` to (status, body) and, for a connection that drops early, `announced` to a larger size."""
+    import whisper_client
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['content-length']))
+            server.keys.append(self.headers.get('X-API-Key'))
+            status, body = server.answer
+            self.send_response(status)
+            self.send_header('content-length', str(server.announced or len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass  # the client stopped reading, which is what the size limit is for
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.answer, server.announced, server.keys = (200, b'{"rows": []}'), None, []
+    server.url = f'http://127.0.0.1:{server.server_port}'
+    monkeypatch.setattr(whisper_client, '_http_post', _shipped_http_post)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+    thread.start()
+    yield server
+    server.shutdown()
+    thread.join()
+    server.server_close()
 
 
 @pytest.fixture()
@@ -198,7 +275,10 @@ def wl(wi, tmp_path, monkeypatch):
     module = _load_logs_module()
     monkeypatch.setattr(module, 'LOG_FILE', str(tmp_path / 'whisper-logs.log'))
     monkeypatch.setattr(module, 'SPOOL_DEFAULT', str(tmp_path / 'whisper-agent-activity.json'))
+    monkeypatch.setattr(module, 'STATE_DIR', str(tmp_path / 'whisper'))
     monkeypatch.setattr(module, 'CURSOR_DEFAULT', str(tmp_path / 'whisper' / 'logs-cursor'))
+    # main() gives up root for good, which must not happen to a pytest process that runs as root.
+    monkeypatch.setattr(module.os, 'geteuid', lambda: 1000)
     for var in (
         'WHISPER_LOGS_SINK',
         'WHISPER_LOGS_SPOOL',

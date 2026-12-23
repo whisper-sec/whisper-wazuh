@@ -46,14 +46,17 @@ steady use we recommend a free key (2,000 an hour), see
 
 ## Prerequisites
 
-* **Wazuh Server (manager) 4.x** — tested on 4.14.5. Wazuh 5.x is not supported: see
+* **Wazuh Server (manager) 4.x, 4.14.12 or later recommended.** Versions before 4.14.8 let an enrolled
+  agent read any file on the manager, including the Whisper key file (CVE-2026-74034). Tested on 4.14.12.
+  Wazuh 5.x is not supported: see
   [the upstream notes](https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/wazuh-5.md).
-* The manager's **bundled Python 3.10** — the connector is standard-library only; nothing to
+* The manager's **bundled Python** (3.10 on Wazuh 4.14) — the connector is standard-library only; nothing to
   `pip install`.
 * **TLS egress** from the manager to `graph.whisper.online` (the graph API).
 * The **Wazuh indexer reachable** from the manager, to install the field-type template.
 * **An API key is optional.** Without one the graph answers 100 queries an hour and 500 a day, which is
-  about 16 to 20 domains or 25 to 33 IPs an hour. A free key is recommended for steady use. (The
+  about 16 to 20 domains or 25 to 33 IPs an hour. A burst of new addresses in the watched logs is enough to
+  use that up, so a free key is recommended for steady use. (The
   upstream *keyed* features always need one; see [Sources](#sources).)
 
 ---
@@ -78,7 +81,8 @@ head -n 1 /path/to/your-whisper-key.txt > /var/ossec/etc/whisper.key
 
 The connector reads the file on every run, so no restart is needed. On a containerized manager, set the
 `WHISPER_API_KEY` environment variable instead. Do not put the key in `ossec.conf`: it would show up in
-the process list.
+the process list. The key is only sent over HTTPS: with a plain `http://` address in the `api_url` option
+the connector stops with `error class=auth`, unless the address is the manager itself.
 
 | | Queries an hour | Queries a day |
 |---|---|---|
@@ -132,7 +136,8 @@ chown root:wazuh /var/ossec/etc/rules/whisper_rules.xml && chmod 660 /var/ossec/
 numbers/booleans back so range queries work):
 
 ```bash
-curl -sk -u <indexer-user>:<indexer-pass> -XPUT "https://<indexer>:9200/_template/whisper" \
+# curl asks for the password; the CA is the one that signed the indexer's certificate
+curl --cacert /path/to/root-ca.pem -u <indexer-user> -XPUT "https://<indexer>:9200/_template/whisper" \
   -H 'Content-Type: application/json' -d @whisper-template.json
 ```
 
@@ -171,22 +176,29 @@ optional `<options>` knobs tune it: `deadline` (seconds per alert, default `20`;
 timeout and retry backoff shrink to what is left) and `max_iocs` (indicators enriched per alert,
 default `5`). A third, `extra_enrichments`, turns on lookups that are off by default:
 `tls_fingerprint` (1 query per IPv4), `links` (5 per domain), `variants` (registered look-alikes, 1 per
-domain) and `url_lookup` (the full URL in `data.url`, 1 per URL):
+domain) and `url_lookup` (the full URL in `data.url`, 1 per URL). The last one, `exclude_domains`, lists
+domains that are never sent to Whisper, each with its subdomains:
 
 ```xml
-<options>{"deadline": 20, "max_iocs": 5, "extra_enrichments": ["tls_fingerprint"]}</options>
+<options>{"deadline": 20, "max_iocs": 5, "extra_enrichments": ["tls_fingerprint"], "exclude_domains": ["example.com"]}</options>
 ```
 
 **What is sent to Whisper:** only the indicator.
 
 | Indicator | Sent | Not sent |
 |---|---|---|
-| IP | the public IP address | private, reserved and test addresses |
-| Domain | the domain name, and with `variants` also look-alike names generated from it | |
+| IP | the public IP address | private, link-local, multicast, reserved and test addresses |
+| Domain | the domain name, and with `variants` also look-alike names generated from it | names that can only be internal, and the domains in `exclude_domains` |
 | File hash | the SHA-256 | the file, its name and its path |
 | CVE | the CVE id | the package, its version and the affected host |
 | JA3 | the JA3 hash | the addresses and server name of the connection |
-| URL (only with `url_lookup`) | scheme, host, port and path | user name, password, path parameters such as `;jsessionid=`, query string and fragment |
+| URL (only with `url_lookup`) | scheme, host, port and path | user name, password, path parameters such as `;jsessionid=`, query string and fragment. Nothing when the host is an internal name or excluded |
+
+Internal names are those under `.local`, `.localhost`, `.localdomain`, `.internal`, `.intranet`,
+`.private`, `.lan`, `.home`, `.corp`, `.arpa`, `.test`, `.example`, `.invalid` and `.onion`. An internal
+name under a public domain, such as `fileserver.corp.example.com`, is sent unless you list the domain in
+`exclude_domains`. Do that before you watch a group whose alerts carry your own names, such as Sysmon DNS
+queries.
 
 **5. Restart the manager** after these changes:
 
@@ -241,11 +253,12 @@ echo 'integrator.debug=2' >> /var/ossec/etc/local_internal_options.conf
 ```
 
 **Test 1 — the rules render a verdict (`wazuh-logtest`).** `wazuh-logtest` loads the ruleset from
-disk, so it confirms `whisper_rules.xml` maps a verdict to the right level:
+disk, so it confirms `whisper_rules.xml` maps a verdict to the right level. The rules accept an event only
+from the connector's own location, so pass it with `-l`:
 
 ```bash
 # suspicious (a Tor exit) → rule 100502, level 7
-printf '%s\n' '{"integration":"custom-whisper","whisper":{"ioc":"185.220.101.1","verdict":"suspicious","level":"MEDIUM"}}' | /var/ossec/bin/wazuh-logtest
+printf '%s\n' '{"integration":"custom-whisper","whisper":{"ioc":"185.220.101.1","verdict":"suspicious","level":"MEDIUM"}}' | /var/ossec/bin/wazuh-logtest -l custom-whisper
 #   Phase 3: id '100502'  level '7'  "Whisper: 185.220.101.1 is SUSPICIOUS (MEDIUM)"
 
 # known_good → rule 100503 (level 3);  known_bad → rule 100501 (level 12)
@@ -278,7 +291,8 @@ JSON
   the original.
 
 Private / non-global IPs are skipped by design — `grep whisper: /var/ossec/logs/integrations.log`
-shows `skip reason=non-global`, and no alert is produced.
+shows `skip reason=non-global`, and no alert is produced. A failed lookup leaves one line with
+`error class=…` there, with debug off too.
 
 ---
 
@@ -290,7 +304,7 @@ shows `skip reason=non-global`, and no alert is produced.
 * **Adapted by:** Whisper Security.
 * **Licence:** this copy is contributed under this repository's licence (AGPL-3.0), like every other
   integration here. The upstream project is MIT-licensed.
-* **Tested versions:** Wazuh **4.14.5**; the Whisper graph API (`graph.whisper.online`).
+* **Tested versions:** Wazuh **4.14.12**; the Whisper graph API (`graph.whisper.online`).
 * **Maintainer:** Whisper Security (`security@whisper.security`).
 * **Support boundary:** **Vendor-maintained**, best-effort via the upstream repository's issues;
   provided as-is. API keys and tiers for the keyed features: <https://www.whisper.security/pricing>.

@@ -4,6 +4,8 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 RULES = Path(__file__).resolve().parent.parent / 'integrations' / 'whisper'
 
 
@@ -108,6 +110,57 @@ class TestWhisperRules:
     def test_custom_id_range(self):
         for rid in _rules('whisper_rules.xml'):
             assert 100000 <= int(rid) <= 109999  # above the built-in ceiling
+
+
+def _location_in(frame):
+    """The location of a queue message as analysisd reads it: up to the first unescaped colon."""
+    location = re.match(r'1:((?:[^|:]|\|.)*):', frame).group(1)
+    return re.sub(r'\|(.)', r'\1', location)
+
+
+class TestLocation:
+    """Rule 100500 takes events from the connector's own location. Any JSON log can carry the field."""
+
+    @staticmethod
+    def _matches(location):
+        element = _rules('whisper_rules.xml')['100500'].find('location')
+        assert element.get('type') == 'pcre2'
+        return bool(re.search(element.text, location))
+
+    @pytest.mark.parametrize(
+        'agent',
+        [
+            None,
+            {'id': '000', 'name': 'manager.example.com'},
+            {'id': '001', 'name': 'web01', 'ip': '10.0.0.5'},
+            {'id': '002', 'name': 'web01', 'ip': '10.0.0.0/24'},
+            {'id': '003', 'name': 'db-01_a.b', 'ip': 'any'},
+            {'id': '004', 'name': '01', 'ip': '2001:0DB8:0000:0000:0000:0000:0000:0001'},
+            {'id': '1005', 'name': 'no-ip'},
+        ],
+    )
+    def test_every_form_the_connector_sends(self, wi, agent):
+        location = _location_in(wi.frame_event({'integration': 'custom-whisper'}, agent))
+        assert self._matches(location)
+        assert self._matches(re.sub(r'^\[\d+\] ', '', location))  # analysisd drops the agent id
+
+    @pytest.mark.parametrize(
+        'location',
+        [
+            '/var/log/app.json',
+            '/var/log/app/x->custom-whisper',
+            '/var/log/app/(web01) any->custom-whisper',
+            '(web01) any->/var/log/app.json',
+            '(web01) any->/var/log/app/x->custom-whisper',
+            '(web01) any->C:\\logs\\custom-whisper',
+            '/var/log/custom-whisper',
+            'custom-whisper.json',
+            'xcustom-whisper',
+            '10.0.0.5',
+        ],
+    )
+    def test_no_monitored_file_matches(self, location):
+        assert not self._matches(location)
 
 
 class TestTestRules:

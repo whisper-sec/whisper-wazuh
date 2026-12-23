@@ -55,6 +55,11 @@ class TestDetectIoc:
         connector's is_global extraction guard)."""
         assert cli.detect_ioc_type('10.0.0.5') == ('10.0.0.5', 'ipv4')
 
+    @pytest.mark.parametrize('value', ['dc01.corp.local', 'evil.example', '1.0.168.192.in-addr.arpa'])
+    def test_internal_names_accepted(self, cli, value):
+        """The connector never sends these on its own, but here an analyst typed one."""
+        assert cli.detect_ioc_type(value) == (value, 'domain')
+
     @pytest.mark.parametrize('value', ['AS15169', 'as15169', '15169', ' AS15169 '])
     def test_asn(self, cli, value):
         assert cli.detect_ioc_type(value) == ('AS15169', 'asn')
@@ -197,6 +202,17 @@ class TestMcpClient:
         with pytest.raises(cli.WhisperError):
             self._run(cli, url='http://mcp.example/')
 
+    def test_plain_http_to_this_host_is_allowed(self, cli, monkeypatch):
+        """The same rule as the connector's, from the same function (check_url)."""
+        self._wire(cli, monkeypatch, _mcp_responses(RECORDED))
+        assert self._run(cli, url='http://127.0.0.1:8080/') == RESULT
+
+    @pytest.mark.parametrize('result', ['text', ['text'], 5])
+    def test_result_that_is_no_object(self, cli, monkeypatch, result):
+        self._wire(cli, monkeypatch, _mcp_responses({'jsonrpc': '2.0', 'id': 2, 'result': result}))
+        with pytest.raises(cli.WhisperQueryError):
+            self._run(cli)
+
 
 class TestParseJsonRpc:
     def test_json_body(self, cli):
@@ -233,6 +249,13 @@ class TestParseJsonRpc:
         we fall back to SSE framing (belt-and-braces)."""
         body = _sse({'id': 2, 'a': 2})
         assert cli._parse_jsonrpc(body, {'content-type': ''}, 2)['a'] == 2
+
+    @pytest.mark.parametrize('body', [b'[1]', b'null', b'"data: x"', b'[' * 200_000, b'not json'])
+    @pytest.mark.parametrize('sse', [False, True])
+    def test_body_that_holds_no_object(self, cli, body, sse):
+        headers = {'content-type': 'text/event-stream' if sse else 'application/json'}
+        with pytest.raises(cli.WhisperQueryError):
+            cli._parse_jsonrpc(b'data: ' + body + b'\n\n' if sse else body, headers, 2)
 
 
 class TestRender:
@@ -287,6 +310,61 @@ class TestRender:
             'investigate_indicator',
         )
         assert {k: out[k] for k in RESULT} == RESULT
+
+
+CONTROL = 'a\r\nb\x1b[2J\x1b]52;c;aGk=\x07 \x9b31m\x7f\rc\td'
+CLEANED = 'a\nb\ufffd[2J\ufffd]52;c;aGk=\ufffd \ufffd31m\ufffd\ufffdc\td'
+
+
+class TestTerminalSafety:
+    """Reports quote text that the owner of a domain wrote, and a terminal obeys control characters."""
+
+    def _main(self, cli, monkeypatch, *args, result=None):
+        monkeypatch.setattr(cli, 'run_tool', lambda *a, **k: result or {'markdown': CONTROL})
+        return cli.main(['evil.example', '--api-key', 'k', *args])
+
+    def test_markdown_report(self, cli, monkeypatch, capsys):
+        assert self._main(cli, monkeypatch) == 0
+        assert CLEANED in capsys.readouterr().out
+
+    def test_json_report_stays_valid(self, cli, monkeypatch, capsys):
+        assert self._main(cli, monkeypatch, '--format', 'json') == 0
+        out = capsys.readouterr().out
+        assert not set(out) & set('\x1b\x07\x7f\x9b\r')
+        assert json.loads(out)['markdown'].startswith('a\r\nb\x1b[2J')  # escaped, so a parser gets it
+
+    @pytest.mark.parametrize('fmt', ['md', 'json'])
+    def test_out_file(self, cli, monkeypatch, tmp_path, fmt):
+        path = tmp_path / 'report'
+        assert self._main(cli, monkeypatch, '--format', fmt, '--out', str(path)) == 0
+        assert not set(path.read_bytes().decode()) & set('\x1b\x07\x7f\x9b\r')
+
+    @pytest.mark.parametrize('error', ['WhisperAuthError', 'WhisperQueryError'])
+    def test_error_text(self, cli, monkeypatch, capsys, error):
+        def fail(*args):
+            raise getattr(cli, error)(CONTROL)
+
+        monkeypatch.setattr(cli, 'run_tool', fail)
+        assert cli.main(['evil.example', '--api-key', 'k']) != 0
+        assert CLEANED in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        'args', [['x\x1b[2Jy'], ['a.example', 'x\x1b[2Jy'], ['a.example', '--workflow', '\x9b']]
+    )
+    def test_pasted_arguments(self, cli, capsys, args):
+        try:
+            assert cli.main(args) != 0
+        except SystemExit as stop:  # argparse
+            assert stop.code == 2
+        assert not set(capsys.readouterr().err) & set('\x1b\x9b')
+
+    def test_nesting_too_deep_to_print(self, cli, monkeypatch, capsys):
+        nested = []
+        for _ in range(100_000):
+            nested = [nested]
+        result = {'markdown': 'report', 'extra': nested}
+        assert self._main(cli, monkeypatch, '--format', 'json', result=result) == cli.ERR_GENERAL
+        assert 'nested too deeply' in capsys.readouterr().err
 
 
 class TestKeyResolution:

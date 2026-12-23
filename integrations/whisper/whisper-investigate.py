@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 from typing import NamedTuple
 
@@ -37,9 +38,11 @@ from whisper_client import (
     WhisperQueryError,
     WhisperTransportError,
     _http_post,
+    check_url,
     classify_domain,
     key_header,
     parse_ip,
+    parse_object,
     resolve_api_key,
 )
 
@@ -108,9 +111,21 @@ _KIND_NAMES = {
 _ASN_RE = re.compile(r'(?:AS)?([0-9]{1,10})', re.IGNORECASE)
 
 
+# --- output -------------------------------------------------------------------------------
+def printable(text: str) -> str:
+    """`text` with every control character except newline and tab replaced. A report quotes records
+    their owners wrote (WHOIS, DNS, web pages), and a terminal obeys control characters."""
+    text = text.replace('\r\n', '\n')
+    return ''.join(c if c in '\n\t' or unicodedata.category(c) != 'Cc' else '\ufffd' for c in text)
+
+
+def say(msg: str) -> None:
+    print(printable(f'whisper-investigate: {msg}'), file=sys.stderr)
+
+
 def log_verbose(enabled: bool, msg: str) -> None:
     if enabled:
-        print(f'whisper-investigate: {msg}', file=sys.stderr)
+        say(msg)
 
 
 # --- IOC detection ------------------------------------------------------------------------
@@ -156,23 +171,26 @@ def _parse_jsonrpc(raw: bytes, resp_headers: dict, want_id: 'int | None') -> dic
         if not stripped:
             return {}  # e.g. a 202 for the initialized notification
         try:
-            return json.loads(stripped)
-        except ValueError:
-            if 'data:' not in text:
-                raise WhisperQueryError('non-JSON MCP response body') from None
+            return parse_object(stripped)
+        except WhisperQueryError:
+            if not any(line.startswith('data:') for line in text.splitlines()):
+                raise
             # else: fall through and try SSE framing
     objs = []
+    unusable = None
     for line in text.splitlines():
         if line.startswith('data:'):
             chunk = line[5:].strip()
             if chunk:
                 try:
-                    objs.append(json.loads(chunk))
-                except ValueError:
-                    pass
+                    objs.append(parse_object(chunk))
+                except WhisperQueryError as exc:
+                    unusable = exc
     for obj in objs:
-        if isinstance(obj, dict) and obj.get('id') == want_id:
+        if obj.get('id') == want_id:
             return obj
+    if unusable and not objs:
+        raise unusable
     return objs[-1] if objs else {}
 
 
@@ -192,10 +210,8 @@ def run_tool(mcp_url: str, api_key: str, slug: str, ioc: str, timeout: int, verb
     Raises WhisperAuthError (401/403), WhisperTransportError (network / 5xx), or
     WhisperQueryError (JSON-RPC error, tool error, malformed body).
     """
-    # The X-API-Key is sent to whatever --mcp-url names; refuse plain HTTP so the key can never
-    # go out in cleartext (an analyst pointing --mcp-url at http://attacker would else leak it).
-    if not mcp_url.lower().startswith('https://'):
-        raise WhisperError(f'refusing to send the API key over a non-HTTPS URL: {mcp_url}')
+    # The X-API-Key is sent to whatever --mcp-url names, so refuse a bad one before the handshake.
+    check_url(mcp_url, sends_key=True)
     tool = TOOLS[slug]
     session = {'id': None}
 
@@ -263,6 +279,8 @@ def run_tool(mcp_url: str, api_key: str, slug: str, ioc: str, timeout: int, verb
     )
     check_rpc(resp)
     result = resp.get('result') or {}
+    if not isinstance(result, dict):
+        raise WhisperQueryError(f'{tool.name} returned no result object')
     if result.get('isError'):
         raise WhisperQueryError(f'{tool.name} returned an error: {_result_text(result)[:300]}')
     # The envelope is structuredContent, or the same object as a string in content[0].text.
@@ -271,11 +289,9 @@ def run_tool(mcp_url: str, api_key: str, slug: str, ioc: str, timeout: int, verb
     envelope = result.get('structuredContent')
     if not isinstance(envelope, dict):
         try:
-            envelope = json.loads(_result_text(result))
-        except ValueError:
-            envelope = None
-    if not isinstance(envelope, dict):
-        raise WhisperQueryError(f'{tool.name} returned no result object')
+            envelope = parse_object(_result_text(result))
+        except WhisperQueryError as exc:
+            raise WhisperQueryError(f'{tool.name} returned no result object') from exc
     items = envelope.get('results', envelope.get('rows'))
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         raise WhisperQueryError(f'{tool.name} returned no results')
@@ -406,6 +422,13 @@ def render_json(result: dict, ioc: str, slug: str) -> str:
     return json.dumps({**asked, **result, **asked}, indent=2, ensure_ascii=False)
 
 
+def render(result: dict, ioc: str, slug: str, fmt: str) -> str:
+    try:
+        return (render_json if fmt == 'json' else render_markdown)(result, ioc, slug)
+    except RecursionError as exc:
+        raise WhisperQueryError('the report is nested too deeply to print') from exc
+
+
 # --- CLI ----------------------------------------------------------------------------------
 def resolve_cli_key(flag_key: 'str | None', environ: dict) -> 'str | None':
     """Flag-first for a CLI (an explicit --api-key must win), then env → key file."""
@@ -416,8 +439,13 @@ def resolve_cli_key(flag_key: 'str | None', environ: dict) -> 'str | None':
     return resolve_api_key('', environ)  # env → key file
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        super().error(printable(message))  # it quotes the arguments, which can be pasted text
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog='whisper-investigate',
         description='Run a Whisper investigation against one indicator and print a report.',
     )
@@ -450,59 +478,45 @@ def main(argv: 'list[str]') -> int:
 
     tool = TOOLS.get(args.workflow)
     if tool is None:
-        print(
-            f'whisper-investigate: unknown workflow {args.workflow!r}. Valid: {", ".join(sorted(TOOLS))}',
-            file=sys.stderr,
-        )
+        say(f'unknown workflow {args.workflow!r}. Valid: {", ".join(sorted(TOOLS))}')
         return ERR_USAGE
 
     detected = detect_ioc_type(args.ioc)
     if detected is None:
-        print(
-            f'whisper-investigate: not a recognizable indicator (domain, IP, ASN or prefix): {args.ioc}',
-            file=sys.stderr,
-        )
+        say(f'not a recognizable indicator (domain, IP, ASN or prefix): {args.ioc}')
         return ERR_BAD_IOC
     ioc, kind = detected
     if kind not in tool.kinds:
         takes = ', '.join(name for k, name in _KIND_NAMES.items() if k in tool.kinds)
-        print(
-            f'whisper-investigate: {args.workflow} does not take an indicator of type '
-            f'{_KIND_NAMES[kind]} ({ioc}). It takes: {takes}',
-            file=sys.stderr,
+        say(
+            f'{args.workflow} does not take an indicator of type {_KIND_NAMES[kind]} ({ioc}). '
+            f'It takes: {takes}'
         )
         return ERR_BAD_IOC
 
     api_key = resolve_cli_key(args.api_key, os.environ)
     if not api_key:
-        print(
-            'whisper-investigate: no API key (pass --api-key, set $WHISPER_API_KEY, or the key file)',
-            file=sys.stderr,
-        )
+        say('no API key (pass --api-key, set $WHISPER_API_KEY, or the key file)')
         return ERR_AUTH
 
     try:
         result = run_tool(args.mcp_url, api_key, args.workflow, ioc, args.timeout, args.verbose)
+        report = printable(render(result, ioc, args.workflow, args.format))
     except WhisperAuthError as exc:
-        print(f'whisper-investigate: authentication failed — {exc}', file=sys.stderr)
+        say(f'authentication failed — {exc}')
         return ERR_AUTH
     except WhisperError as exc:
-        print(f'whisper-investigate: {exc}', file=sys.stderr)
+        say(str(exc))
         return ERR_GENERAL
 
-    report = (
-        render_json(result, ioc, args.workflow)
-        if args.format == 'json'
-        else render_markdown(result, ioc, args.workflow)
-    )
     if args.out:
         try:
-            with open(args.out, 'w') as f:
+            with open(args.out, 'w', encoding='utf-8') as f:
                 f.write(report + ('\n' if not report.endswith('\n') else ''))
         except OSError as exc:
-            print(f'whisper-investigate: cannot write {args.out}: {exc}', file=sys.stderr)
+            say(f'cannot write {args.out}: {exc}')
             return ERR_GENERAL
-        print(f'whisper-investigate: report written to {args.out}', file=sys.stderr)
+        say(f'report written to {args.out}')
     else:
         print(report)
     return 0

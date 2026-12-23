@@ -41,8 +41,8 @@ class TestWatermark:
 
     def test_agent_filter_inlined_when_valid(self, wl, router, load_fixture, tmp_path):
         router.add("op:'logs'", _outer_rows(load_fixture))
-        wl.fetch_logs(_cfg(wl, tmp_path, agent='a98874349306a52c8'), 100)
-        assert "agent:'a98874349306a52c8'" in router.calls[-1][0]
+        wl.fetch_logs(_cfg(wl, tmp_path, agent='a0123456789abcdef'), 100)
+        assert "agent:'a0123456789abcdef'" in router.calls[-1][0]
 
 
 class TestCursorAdvance:

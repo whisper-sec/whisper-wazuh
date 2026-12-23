@@ -8,7 +8,8 @@ them to the manager as decoded `data.whisper_agent.*` alerts. It requires the te
 key (the same key + endpoint enrichment already uses) and NEVER modifies enrichment.
 
 Runs on the manager under the bundled Python (3.10) — stdlib only. Scheduled by a
-`<wodle name="command">` (default 60s); each run pulls new rows since the persisted cursor,
+`<wodle name="command">` (default 60s), which starts it as root: main() continues as the wazuh user
+before it opens any file (drop_privileges). Each run pulls new rows since the persisted cursor,
 projects them per kind, and writes NDJSON to a spool the logcollector tails (default sink)
 or injects them on the analysisd socket (WHISPER_LOGS_SINK=socket).
 
@@ -35,8 +36,10 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from datetime import datetime, timezone
+from pwd import getpwnam
 
 # --- reuse the enrichment module as the shared Whisper client -----------------------------
 # custom-whisper.py is hyphenated (Wazuh's `<name>.py` convention) so it is not importable by
@@ -69,7 +72,8 @@ w = _load_enrichment()
 pwd = os.path.dirname(_DIR)
 LOG_FILE = f'{pwd}/logs/whisper-logs.log'
 SPOOL_DEFAULT = f'{pwd}/logs/whisper-agent-activity.json'
-CURSOR_DEFAULT = f'{pwd}/var/whisper/logs-cursor'
+STATE_DIR = f'{pwd}/var/whisper'  # shared with the connector: dedup.db lives here too
+CURSOR_DEFAULT = f'{STATE_DIR}/logs-cursor'
 
 INTEGRATION_NAME = 'whisper-logs'
 
@@ -81,6 +85,11 @@ ALL_KINDS = ('dns', 'conn', 'alloc')
 # several events can share a millisecond, so rows on the boundary are re-fetched next poll;
 # dedup suppresses the re-emit. 10 min is comfortably longer than the poll interval.
 LOGS_SEEN_RETAIN_MS = 10 * 60 * 1000
+# Rotation is done here, because the official manager image has neither cron nor logrotate. One old
+# copy is kept (`.1`), so each file takes at most twice this much disk, plus one poll.
+SPOOL_MAX_BYTES = 100 * 1024 * 1024
+LOG_MAX_BYTES = 10 * 1024 * 1024
+MAX_LOG_LINE = 2000
 
 # Bare agent id (a<hex>) or the op:list-prefixed form (agent-a<hex>). Validated before it is
 # ever inlined into Cypher (from/limit are ints, injection-safe by construction).
@@ -104,10 +113,61 @@ def _numeric_ts(value: 'object') -> 'int | None':
     return int(value)
 
 
+# --- privileges ----------------------------------------------------------------------------
+def drop_privileges() -> None:
+    """Continue as the owner of STATE_DIR, the wazuh user, when started as root. Everything this script
+    writes sits in directories that user owns, so root is not needed there and must not be used: a file
+    root creates (dedup.db above all) is one the connector can no longer write.
+
+    STATE_DIR is not in a volume of the official containers, so it can be missing when the rest of the
+    installation is there. It is then made here, because only root can write to its parent. That is also
+    why the path can be trusted here. Raises OSError or KeyError when the change of user is not possible."""
+    if os.geteuid() != 0:
+        return
+    try:
+        owner = os.stat(STATE_DIR)
+        uid, gid = owner.st_uid, owner.st_gid
+    except FileNotFoundError:
+        os.mkdir(STATE_DIR)
+        uid = gid = 0
+    if not (uid and gid):
+        user = getpwnam('wazuh')
+        uid, gid = user.pw_uid, user.pw_gid
+        os.chown(STATE_DIR, uid, gid)
+        os.chmod(STATE_DIR, 0o770)
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+# --- size limits ---------------------------------------------------------------------------
+def rotate(path: str, max_bytes: int) -> None:
+    """Move `path` to `path.1` once it holds `max_bytes`, and start an empty file in its place. Only a
+    regular file is rotated, and the new one is created without following a link. Raises OSError."""
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(current.st_mode) or current.st_size < max_bytes:
+        return
+    os.replace(path, f'{path}.1')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660)
+    try:
+        os.fchmod(fd, 0o660)  # the umask does not apply to the mode the installer gives the spool
+    finally:
+        os.close(fd)
+
+
 # --- logging (file only; NEVER stdout — the command wodle would ingest it) -----------------
 def log(msg: str) -> None:
+    """One bounded line per call: messages carry text the API sent."""
+    msg = ''.join(c if c.isprintable() else ' ' for c in msg[:MAX_LOG_LINE])
     try:
-        with open(LOG_FILE, 'a') as f:
+        rotate(LOG_FILE, LOG_MAX_BYTES)
+    except OSError:
+        pass  # keep writing to the file that is there
+    try:
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(f'{datetime.now(timezone.utc).isoformat(timespec="seconds")} whisper-logs: {msg}\n')
     except OSError:
         pass  # never let logging kill the run
@@ -505,6 +565,14 @@ def poll(cfg: dict) -> int:
     # moves past everything the API returned this poll.
     next_cursor = advance_cursor(records)
 
+    if cfg['sink'] != 'socket':
+        # Before the first write and never between two writes of one poll: logcollector has had the
+        # whole interval to read the old rows, but would miss rows moved away right after writing.
+        try:
+            rotate(cfg['spool'], SPOOL_MAX_BYTES)
+        except OSError as exc:
+            log(f'could not rotate {cfg["spool"]}, still appending to it: {exc}')
+
     records = [r for r in records if r.get('kind') in cfg['kinds']]
     fresh, conn = filter_new(records)
 
@@ -557,6 +625,12 @@ def poll(cfg: dict) -> int:
 
 
 def main(argv: 'list[str]') -> int:
+    try:
+        drop_privileges()
+    except (OSError, KeyError) as exc:
+        # Not log(): the log file must not be opened as root either.
+        sys.stderr.write(f'whisper-logs: cannot continue as the wazuh user, nothing polled: {exc}\n')
+        return 1
     cfg = resolve_config(argv, os.environ)
     if not cfg['api_key']:
         log(

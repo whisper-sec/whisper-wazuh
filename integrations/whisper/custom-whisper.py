@@ -27,6 +27,7 @@ import socket
 import sqlite3
 import sys
 import time
+import unicodedata
 from datetime import date, datetime, timezone
 from urllib.parse import quote, urlsplit
 
@@ -77,6 +78,7 @@ ERR_INVALID_JSON = 7
 ERR_AUTH = 8  # terminal auth failure (TC-12)
 
 INTEGRATION_NAME = 'custom-whisper'
+ENRICHMENT_GROUP = 'whisper_enrichment'  # carried by every alert of whisper_rules.xml
 
 # Wazuh home is one level up from integrations/. realpath (not abspath) so a symlinked
 # install still resolves inside /var/ossec — mirrors the stock virustotal.py idiom.
@@ -106,6 +108,28 @@ DEFAULT_DEDUP_SCOPE = 'endpoint'  # 'endpoint' (key includes agent_id) | 'org' �
 #   url_lookup       assess the full URL in data.url, not only its host (1 query). Off by default
 #                    because a URL path can say more about a user than a host name does.
 KNOWN_EXTRA_ENRICHMENTS = frozenset({'tls_fingerprint', 'links', 'variants', 'url_lookup'})
+
+# Names under these can only be internal or unresolvable, so they tell the API about the network they
+# come from and can never have an answer. A name under a public suffix is not recognisable as internal:
+# that is what the option exclude_domains is for.
+INTERNAL_SUFFIXES = frozenset(
+    {
+        'local',
+        'localhost',
+        'localdomain',
+        'internal',
+        'intranet',
+        'private',
+        'lan',
+        'home',
+        'corp',
+        'arpa',
+        'test',
+        'example',
+        'invalid',
+        'onion',
+    }
+)
 
 # --- IOC extraction table (mapping §9, validated by issue #12 Q1 on 2026-07-06) ---------
 # One table, one row per path: (full dotted path from the alert root, hint, status).
@@ -189,6 +213,10 @@ class WhisperSocketError(WhisperError):
     log_class = 'socket'
 
 
+# What reading an answer raises when a field has a type or a nesting this version does not expect.
+_SHAPE_ERRORS = (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError)
+
+
 # --- logging (virustotal.py convention + the normative vocabulary) ----------------------
 debug_enabled = False
 
@@ -257,12 +285,16 @@ def log_always(msg: str) -> None:
     """Unconditional log write (bad-argument errors are logged even with debug off). Always one line:
     messages carry alert fields, and a line break in one would forge a record."""
     msg = ''.join(c if c.isprintable() else ' ' for c in msg)
-    print(msg)
+    # never let logging kill the run
     try:
-        with open(LOG_FILE, 'a') as f:
+        print(msg)
+    except (OSError, UnicodeEncodeError):
+        pass
+    try:
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(msg + '\n')
     except OSError:
-        pass  # never let logging kill the run
+        pass
 
 
 def debug(msg: str) -> None:
@@ -289,10 +321,22 @@ def log_api(url: str, ms: int) -> None:
 whisper_client.log_api = log_api
 
 
+MAX_ERROR_DETAIL = 300
+_URL_QUERY_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://[^\s?#"\'<>]*)[?#][^\s"\'<>]*', re.IGNORECASE)
+
+
+def _error_line(exc: WhisperError) -> str:
+    """Bounded, and without the query string of any URL in it: that part can hold a token."""
+    detail = _URL_QUERY_RE.sub(r'\1', str(exc)[:2000])
+    return f'whisper: error class={exc.log_class} detail={detail[:MAX_ERROR_DETAIL]}'
+
+
 def log_error(exc: WhisperError) -> None:
+    """One line per failed lookup, written with debug off too: without it the only trace of a failure
+    is an exit status in ossec.log."""
     if isinstance(exc, WhisperRateLimitError):
         return  # already on record: log_rate_limit wrote it where it happened
-    debug(f'whisper: error class={exc.log_class} detail={exc}')
+    log_always(_error_line(exc))
 
 
 _rate_limit_logged = False
@@ -303,7 +347,7 @@ def log_rate_limit(exc: WhisperError) -> None:
     global _rate_limit_logged
     if not _rate_limit_logged:
         _rate_limit_logged = True
-        log_always(f'whisper: error class={exc.log_class} detail={exc}')
+        log_always(_error_line(exc))
 
 
 def log_emit(key: str, payload_bytes: int) -> None:
@@ -311,16 +355,30 @@ def log_emit(key: str, payload_bytes: int) -> None:
 
 
 # --- configuration resolution ------------------------------------------------------------
+class OptionsError(Exception):
+    """The <options> cannot be used. The run stops: they may name domains that must not be sent."""
+
+
 def load_options(path: str) -> dict:
-    """Read the <options> JSON tmp file (argv[5]); empty/missing/invalid → {}."""
+    """Read the <options> JSON tmp file (argv[5]); empty or missing → {}, anything unusable raises."""
     if not path:
         return {}
     try:
-        with open(path) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        with open(path, encoding='utf-8') as f:
+            text = f.read().strip()
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise OptionsError('<options> cannot be read') from exc
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise OptionsError('<options> is not valid JSON') from exc
+    if not isinstance(data, dict):
+        raise OptionsError('<options> is not a JSON object')
+    return data
 
 
 def resolve_dedup_ttl(options: dict, environ: dict) -> int:
@@ -386,29 +444,73 @@ def resolve_dedup_scope(options: dict, environ: dict) -> bool:
     return DEFAULT_DEDUP_SCOPE == 'endpoint'
 
 
-def resolve_extra_enrichments(options: dict, environ: dict) -> 'frozenset[str]':
-    """The opt-in Tier-2 enrichments to run, intersected with KNOWN_EXTRA_ENRICHMENTS (#32).
+def _resolve_names(options: dict, option: str, environ: dict, variable: str) -> 'list[str]':
+    """A list of names: <options> (JSON list, or comma string) → environment (comma-separated) → none.
 
-    <options>.extra_enrichments (JSON list, or comma string) → WHISPER_EXTRA_ENRICHMENTS
-    (comma-separated) → default none. Unknown names are ignored — a typo silently disables
-    the feature, never errors the run.
-
-    A PRESENT `extra_enrichments` key is authoritative regardless of shape: a valid list/string
-    is parsed, a malformed value (dict/int/bool) means "no extras" — it must NOT silently fall
-    through to the env var (that would let a config typo be overridden by a stale environment).
-    Only an ABSENT key falls through to the environment.
+    A PRESENT option key is authoritative regardless of shape: a valid list/string is parsed, a
+    malformed value (dict/int/bool) means "none" — it must NOT silently fall through to the env var
+    (that would let a config typo be overridden by a stale environment). Only an ABSENT key falls
+    through to the environment.
     """
-    if 'extra_enrichments' in options:
-        raw = options['extra_enrichments']
+    if option in options:
+        raw = options[option]
         if isinstance(raw, (list, tuple)):
             names = [str(x) for x in raw]
         elif isinstance(raw, str):
             names = raw.split(',')
         else:
-            names = []  # present but malformed → no extras (do not defer to env)
+            names = []  # present but malformed → none (do not defer to env)
     else:
-        names = environ.get('WHISPER_EXTRA_ENRICHMENTS', '').split(',')
-    return frozenset(n.strip() for n in names if n.strip()) & KNOWN_EXTRA_ENRICHMENTS
+        names = environ.get(variable, '').split(',')
+    return [n.strip() for n in names if n.strip()]
+
+
+def resolve_extra_enrichments(options: dict, environ: dict) -> 'frozenset[str]':
+    """The opt-in Tier-2 enrichments to run, intersected with KNOWN_EXTRA_ENRICHMENTS (#32).
+
+    <options>.extra_enrichments → WHISPER_EXTRA_ENRICHMENTS → default none (_resolve_names). Unknown
+    names are ignored — a typo silently disables the feature, never errors the run.
+    """
+    names = _resolve_names(options, 'extra_enrichments', environ, 'WHISPER_EXTRA_ENRICHMENTS')
+    return frozenset(names) & KNOWN_EXTRA_ENRICHMENTS
+
+
+def resolve_exclude_domains(options: dict, environ: dict) -> 'frozenset[str]':
+    """The admin's own domains, which are never sent; each one covers its subdomains too.
+
+    <options>.exclude_domains → WHISPER_EXCLUDE_DOMAINS → default none (_resolve_names). Accepts the
+    forms `corp.example.com`, `.corp.example.com` and `*.corp.example.com`, and compares a name with
+    accents in the encoded form (xn--...) that alerts carry. Anything else, such as a URL or a name with
+    a port, raises: it would match nothing, and the names it was meant to protect would be sent.
+    """
+    listed = options.get('exclude_domains', '')
+    if not isinstance(listed, str) and not (
+        isinstance(listed, list) and all(isinstance(name, str) for name in listed)
+    ):
+        raise OptionsError('exclude_domains in <options> is not a list of names')
+    excluded = set()
+    for name in _resolve_names(options, 'exclude_domains', environ, 'WHISPER_EXCLUDE_DOMAINS'):
+        labels = name.lower().removeprefix('*').strip('.').split('.')
+        name = '.'.join(map(_encode_label, labels))
+        if not name:
+            continue
+        if classify_domain(name) is None and not _LABEL_RE.match(name):
+            raise OptionsError(
+                'exclude_domains (or WHISPER_EXCLUDE_DOMAINS) holds an entry that is not a domain name'
+            )
+        excluded.add(name)
+    return frozenset(excluded)
+
+
+_LABEL_RE = re.compile(r'^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$')  # a zone of one label, such as `corp`
+
+
+def _encode_label(label: str) -> str:
+    """One label as DNS carries it. Not the 'idna' codec: it follows the rules of 2003, which turn the
+    German sharp s into "ss" and so name another domain."""
+    if label.isascii():
+        return label
+    return 'xn--' + unicodedata.normalize('NFC', label).encode('punycode').decode('ascii')
 
 
 def _argv_int(args: 'list[str]', idx: int, default: int) -> int:
@@ -425,8 +527,9 @@ def _argv_int(args: 'list[str]', idx: int, default: int) -> int:
 
 # --- alert handling ----------------------------------------------------------------------
 def load_alert(path: str) -> dict:
-    """Read the single-alert JSON tmp file integratord hands us (argv[1])."""
-    with open(path) as f:
+    """Read the single-alert JSON tmp file integratord hands us (argv[1]). A log line can hold any
+    byte, and one that is not UTF-8 must not cost the alert its enrichment."""
+    with open(path, encoding='utf-8', errors='replace') as f:
         return json.load(f)
 
 
@@ -441,8 +544,16 @@ def get_nested(obj: dict, dotted: str):
 
 
 def is_self_alert(alert: dict) -> bool:
-    """Feedback-loop guard #3: never process our own enrichment alerts (mapping §8)."""
-    return get_nested(alert, 'data.integration') == INTEGRATION_NAME
+    """Feedback-loop guard #3: never process our own enrichment alerts (mapping §8). Decided by the
+    group of the rule that fired: the event's own fields come from whoever wrote the log line."""
+    groups = get_nested(alert, 'rule.groups')
+    return isinstance(groups, list) and ENRICHMENT_GROUP in groups
+
+
+def _is_under(domain: str, names: 'frozenset[str]') -> bool:
+    """True when `domain` is one of `names` or a subdomain of one."""
+    labels = domain.split('.')
+    return any('.'.join(labels[i:]) in names for i in range(len(labels)))
 
 
 # _strip_port / parse_ip / classify_domain / extract_url_host imported from whisper_client.
@@ -452,6 +563,7 @@ def _classify(value: str, hint: str) -> 'tuple[str | None, str | None, str | Non
     Returns a tagged tuple — plain data flow, no exceptions as control flow:
       ('ok', ioc, ioc_type)        — a global IP, plausible domain, SHA-256, CVE id or JA3
       ('non-global', display, None) — an IP the public-IP guard rejects
+      ('internal-domain', name, None): a name that can only be internal (INTERNAL_SUFFIXES)
       (None, None, None)            — not an IOC of this hint's kind
     """
     v = value.strip()
@@ -469,12 +581,16 @@ def _classify(value: str, hint: str) -> 'tuple[str | None, str | None, str | Non
         v = host  # the host may itself be an IP or a domain — fall through
     ip = parse_ip(v)
     if ip is not None:
-        if not ip.is_global:
+        # ipaddress calls multicast, the old site-local range fec0::/10 and the old way to write an
+        # IPv4 address as IPv6 (::10.0.0.1, reserved) global.
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, 'is_site_local', False):
             return ('non-global', str(ip), None)
         return ('ok', str(ip), 'ipv4' if ip.version == 4 else 'ipv6')
     if hint in ('domain', 'url_host'):
         domain = classify_domain(v)
         if domain is not None:
+            if _is_under(domain, INTERNAL_SUFFIXES):
+                return ('internal-domain', domain, None)
             return ('ok', domain, 'domain')
     return (None, None, None)
 
@@ -484,6 +600,7 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
 
     Emits the normative guard lines (acceptance §3):
       skip reason=non-global        — public-IP guard (TC-04/05)
+      skip reason=internal-domain:    a name that can only be internal
       skip reason=unsupported-type  — inactive path rows (TC-22)
       skip reason=cve-solved        — the alert reports the vulnerability as fixed
       skip reason=no-ioc            — NO supported path had any value at all (TC-21);
@@ -511,8 +628,8 @@ def extract_iocs(alert: dict) -> 'list[tuple[str, str, str]]':
                 debug(f'whisper: ignoring non-string value at {path}')
                 continue
             kind, ioc, ioc_type = _classify(raw, hint)
-            if kind == 'non-global':
-                log_skip('non-global', ioc=ioc)
+            if kind in ('non-global', 'internal-domain'):
+                log_skip(kind, ioc=ioc)
             elif kind == 'ok' and solved:
                 log_skip('cve-solved', ioc=ioc)
             elif kind == 'ok':
@@ -560,6 +677,20 @@ def extract_urls(alert: dict) -> 'list[tuple[str, str, str]]':
             if url and all(url != seen for seen, _, _ in found):
                 found.append((url, 'url', path))
     return found
+
+
+def drop_excluded(
+    candidates: 'list[tuple[str, str, str]]', excluded: 'frozenset[str]'
+) -> 'list[tuple[str, str, str]]':
+    """The candidates without the domains, and the URLs on hosts, that the admin listed."""
+    kept = []
+    for ioc, ioc_type, path in candidates:
+        host = ioc if ioc_type == 'domain' else extract_url_host(ioc)
+        if host and _is_under(host, excluded):
+            log_skip('excluded-domain', ioc=host)
+        else:
+            kept.append((ioc, ioc_type, path))
+    return kept
 
 
 def make_dedup_key(ioc_type: str, ioc: str, agent_id: str, include_agent: bool = True) -> str:
@@ -1828,7 +1959,7 @@ def main(args: 'list[str]') -> int:
     except FileNotFoundError:
         log_always(f'# Error: Alert file not found: {args[ALERT_INDEX]}')
         return ERR_FILE_NOT_FOUND
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         log_always(f'# Error: Invalid alert JSON: {exc}')
         return ERR_INVALID_JSON
 
@@ -1843,13 +1974,20 @@ def main(args: 'list[str]') -> int:
     if not candidates:
         return 0
 
-    options = load_options(args[OPTIONS_INDEX] if len(args) > OPTIONS_INDEX else '')
+    try:
+        options = load_options(args[OPTIONS_INDEX] if len(args) > OPTIONS_INDEX else '')
+        excluded = resolve_exclude_domains(options, os.environ)
+    except OptionsError as exc:
+        # The stock integrations stop with the same code on options they cannot parse.
+        log_always(f'# Error: Invalid options: {exc}. Nothing is looked up until this is fixed')
+        return ERR_INVALID_JSON
     api_url = resolve_api_url(options, os.environ)
     dedup_ttl = resolve_dedup_ttl(options, os.environ)
     include_agent = resolve_dedup_scope(options, os.environ)
     extra = resolve_extra_enrichments(options, os.environ)
     if 'url_lookup' in extra:
         candidates += extract_urls(alert)
+    candidates = drop_excluded(candidates, excluded)
     budget = resolve_deadline(options, os.environ)
     max_iocs = resolve_max_iocs(options, os.environ)
     api_key = resolve_api_key(args[APIKEY_INDEX] if len(args) > APIKEY_INDEX else '', os.environ)
@@ -1869,12 +2007,14 @@ def main(args: 'list[str]') -> int:
 
     emitted = 0
     errors = 0
+    out_of_time = 0
     attempted = 0
     try:
         for ioc, ioc_type, field_path in candidates:
             if time.monotonic() >= deadline:
                 log_skip('deadline', ioc=ioc)
                 errors += 1  # the run was cut short — an all-skipped run exits non-zero (TC-13)
+                out_of_time += 1
                 continue
             key = make_dedup_key(ioc_type, ioc, agent_id, include_agent)
             log_invoke(ioc, ioc_type, key)
@@ -1914,6 +2054,12 @@ def main(args: 'list[str]') -> int:
             except WhisperError as exc:
                 log_error(exc)
                 errors += 1
+            except _SHAPE_ERRORS as exc:
+                log_error(WhisperQueryError(f'unexpected answer ({type(exc).__name__}: {exc})'))
+                errors += 1
+        if out_of_time and out_of_time == errors and not emitted:
+            # Nothing else in this run says why it is about to end with exit status 1.
+            log_error(WhisperDeadlineError(f'no time left to look up {out_of_time} indicator(s)'))
     except WhisperDeadlineError as exc:
         # The hard ceiling fired outside a query (a stalled dedup/socket step): the budget is gone,
         # so stop the whole run rather than start anything else.

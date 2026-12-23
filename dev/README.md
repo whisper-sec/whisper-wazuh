@@ -7,16 +7,26 @@ production cluster while staying light enough for a laptop.
 ## Provenance
 
 The files under [`wazuh-single-node/`](wazuh-single-node/) are vendored from the official
-[`wazuh/wazuh-docker`](https://github.com/wazuh/wazuh-docker) repository at tag **`v4.14.5`**
+[`wazuh/wazuh-docker`](https://github.com/wazuh/wazuh-docker) repository at tag **`v4.14.12`**
 (`single-node/` directory). Those upstream files are licensed **GPLv2** (see the header in each
 compose file). This pins our target Wazuh version — see issue #4.
 
-**Local modifications** (for the dev reverse proxy + a tidier cert layout):
-- `docker-compose.yml` — dashboard host port moved `443` → `5601` so Traefik can own `:443`;
-  cert mounts repointed to `config/certs/`.
+**Local modifications.** Repeat them when you re-vendor; `tests/test_dev_stack.py` fails when one of the
+first two is lost:
+- Every published port is bound to `127.0.0.1`. The stack runs with the public default passwords, so it
+  must not be reachable from the network your machine is on.
+- Every image is pinned by digest (`tag@sha256:...`). Dependabot proposes updates for the
+  `docker-compose*.yml` files. It does not read `generate-indexer-certs.yml`, so check that one by hand.
+- `docker-compose.yml` — dashboard host port moved `443` → `5601` so Traefik can own `:443`; syslog port
+  `514/udp` removed, because the manager configuration has no syslog listener; cert mounts repointed to
+  `config/certs/`.
 - `generate-indexer-certs.yml` — certs are generated into `config/certs/`.
 - Added (not upstream): `docker-compose.traefik.yml`, `config/traefik/`, `scripts/dev-init.sh`,
-  `docker-compose.agent.yml`, `config/wazuh_agent/`, and a repo-root `Makefile`.
+  `scripts/dev-untrust-ca.sh`, `docker-compose.agent.yml`, `config/wazuh_agent/`, and a repo-root
+  `Makefile`.
+
+If you have a stack from an older version, run `make dev-reset` before the first start with the new
+images. The data volumes keep the files of the old version.
 
 All TLS material — the Wazuh cluster certs **and** the Traefik `*.whisper-wazuh-dev.localhost`
 wildcard — lives under `config/certs/` and is gitignored.
@@ -40,6 +50,7 @@ cd dev/wazuh-single-node
 
 # 1. Generate the self-signed TLS certs (output is gitignored)
 docker compose -f generate-indexer-certs.yml run --rm generator
+#    "find: command not found" in its output is harmless: the generator sets the file modes itself
 
 # 2. Bring up the stack
 docker compose up -d
@@ -56,7 +67,8 @@ errors in the logs until the indexer is ready.
 | Indexer API | https://localhost:9200 | `admin` / `SecretPassword` |
 | Manager API | https://localhost:55000 | `wazuh-wui` / `MyS3cr37P450r.*-` |
 
-The certs are self-signed, so browsers and `curl` will warn (`curl -k`).
+The certs are self-signed, so browsers and `curl` will warn (`curl -k`). All ports listen on `127.0.0.1`
+only, so nothing here can be reached from another machine.
 
 > ⚠️ These are upstream **default** dev passwords. Change them before any non-local use — see
 > the Wazuh docs on changing default passwords.
@@ -87,6 +99,17 @@ docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
 Traefik's own dashboard (debugging): http://127.0.0.1:8080/dashboard/ (localhost only).
 The direct `localhost:5601/9200/55000` endpoints above still work alongside the domains.
 
+**Remove the CA when you are done.** `dev-init.sh` makes your whole machine trust the dev root CA, and
+the private key of that CA is a plain file in `config/certs/`. Anyone who gets that file can issue a
+certificate that your machine accepts for any site. To stop trusting it (macOS and Linux, uses sudo):
+
+```bash
+make dev-untrust-ca
+```
+
+Run it before you delete `config/certs/`, because on macOS it identifies the certificate by that file.
+Traefik gets only its own certificate and key, not the key of the CA.
+
 ## Stop / reset
 
 ```bash
@@ -101,16 +124,18 @@ After a `down -v`, re-run the cert generation step before the next `up`.
 
 ## Ports
 
+All of them on `127.0.0.1` only. An agent in a container of this stack uses the compose network, not
+these ports.
+
 | Port | Purpose |
 |---|---|
 | 1514/tcp | Agent events |
 | 1515/tcp | Agent enrollment |
-| 514/udp | Syslog |
 | 55000/tcp | Wazuh Manager API |
 | 9200/tcp | Indexer (OpenSearch) API |
 | 5601/tcp | Dashboard (HTTPS, direct) |
 | 443/tcp | Traefik (HTTPS, domain routing) |
-| 8080/tcp | Traefik dashboard (localhost only) |
+| 8080/tcp | Traefik dashboard |
 
 ## Make shortcuts
 
@@ -121,6 +146,7 @@ make dev-init   # one-time: dev cert + /etc/hosts + trust CA (sudo)
 make dev-up     # start with Traefik domain access
 make dev-ps     # status
 make dev-down   # stop (keep data)   |   make dev-reset = wipe volumes
+make dev-untrust-ca   # when you no longer need it: remove the dev CA from your trust store (sudo)
 ```
 
 `make dev-up-basic` starts the stack without Traefik (localhost ports only).
@@ -205,7 +231,7 @@ connector **deliberately skips it** — use a public IOC to see enrichment.
 
 [`wazuh-5-single-node/`](wazuh-5-single-node/) is a **separate**, pinned Wazuh **5.0.0** stack
 (manager + indexer + dashboard). It exists only to assess whether the bundle works on Wazuh 5.0
-(see [`docs/wazuh-5.md`](../docs/wazuh-5.md)); the supported target stays 4.14.5 above.
+(see [`docs/wazuh-5.md`](../docs/wazuh-5.md)); the supported target stays 4.14.12 above.
 
 **Provenance.** Vendored from [`wazuh/wazuh-docker`](https://github.com/wazuh/wazuh-docker) at tag
 **`v5.0.0`** (GPLv2, headers kept): `single-node/docker-compose.yml`,
@@ -239,10 +265,10 @@ and then runs it only inside a throwaway container of the pinned manager image w
 generated files (`config/credentials/*.env`, `wazuh-ca/`) are root-owned: reading or deleting them
 needs root.
 
-**Run.** The two stacks share host ports (1514, 1515, 1517, 55000, 443): stop the 4.14.5 stack first.
+**Run.** The two stacks share host ports (1514, 1515, 1517, 55000, 443): stop the 4.14.12 stack first.
 
 ```bash
-make dev-down                # stop the 4.14.5 stack (keeps its volumes)
+make dev-down                # stop the 4.14.12 stack (keeps its volumes)
 make dev5-certs              # download the cert tool, issue certs, generate credentials
 make dev5-up                 # start the 5.0 stack
 make dev5-whisper-install    # run install.sh, which refuses a 5.x manager; see docs/wazuh-5.md

@@ -92,7 +92,8 @@ This is the important flow — the numbered steps from the picture, spelled out:
   3. The connector EXTRACTS the indicator
      - pulls IPs/domains from known fields (data.srcip, data.dns.rrname, …), and
        file hashes, CVE ids and JA3 values from alerts in the groups you added
-     - SKIPS private/reserved IPs (10.x, 192.168.x, TEST-NET) — nothing to look up
+     - SKIPS private/reserved IPs (10.x, 192.168.x, TEST-NET), names that can only be
+       internal (printer.local), and the domains you excluded: nothing is sent for these
 
   4. The connector ENRICHES it against the Whisper graph  (HTTPS, with your key if set)
      - explain()  → the threat read: coverage, level, and which feeds list it
@@ -109,7 +110,8 @@ This is the important flow — the numbered steps from the picture, spelled out:
   6. The connector WRITES BACK a new alert onto the analysisd queue socket
      1:custom-whisper:{"whisper":{"verdict":"suspicious", …}}
 
-  7. analysisd re-decodes it, OUR RULES match, and assign a LEVEL
+  7. analysisd re-decodes it, OUR RULES match, and assign a LEVEL. They accept the event
+     only from the connector's own location, so another log cannot imitate a verdict
      verdict "suspicious"  →  rule 100502  →  level 7
 
   8. The indexer TEMPLATE coerces the field types (analysisd stringifies everything),
@@ -155,7 +157,8 @@ The connector and CLI answer *"what's known about this indicator?"* — intel fr
 The log source answers a different question: *"what did my own agents actually do?"* That data lives
 in the Whisper control plane behind your API key, so this is the **keyed** tier.
 
-It's a scheduled **poller** (`whisper-logs`), not an alert hook. A 60-second `command`-wodle runs it;
+It's a scheduled **poller** (`whisper-logs`), not an alert hook. A 60-second `command`-wodle starts it
+as root, and it continues as the `wazuh` user;
 each run pulls the tenant's newest activity rows since a saved cursor, decodes them per kind (DNS,
 egress connection, identity allocation), and emits `data.whisper_agent.*` alerts:
 
@@ -229,7 +232,8 @@ thing is the Whisper API itself.
 **Bring your own key.**
 We never ship a key. The Whisper key is a per-organization secret; each deployer supplies their
 own (env var for containers, a `640 root:wazuh` key file for VMs). It's deliberately kept out of
-`ossec.conf` so it can't leak into a process command line.
+`ossec.conf` so it can't leak into a process command line, and it is only sent over HTTPS (or to the
+manager itself).
 
 **Heavy fields are opt-in; benign infrastructure stays quiet.**
 The default lookups fit inside the limits of a caller without a key. TLS fingerprints, web links,
@@ -280,6 +284,7 @@ Nullable fields are stripped before sending — a clean indicator produces a sma
   /var/ossec/etc/rules/whisper_rules.xml            verdict → alert level
   /var/ossec/etc/whisper.key                        your API key (640 root:wazuh)
   /var/ossec/var/whisper/dedup.db                   the dedup cache (0770)
+  /var/ossec/var/whisper-backup/                    copies of ossec.conf before each change (0700 root)
   /var/ossec/etc/ossec.conf                         holds the <integration> trigger block
   <indexer>/_template/whisper                        the field-type template
 ```
