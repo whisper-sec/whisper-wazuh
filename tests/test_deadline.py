@@ -92,7 +92,9 @@ class TestDeadline:
         """The connector's execute_query wrapper hands the invocation deadline to the client."""
         seen = {}
 
-        def fake_client_eq(api_url, api_key, cypher, params=None, timeout=10, retries=3, deadline=None):
+        def fake_client_eq(
+            api_url, api_key, cypher, params=None, timeout=10, retries=3, deadline=None, advisories=None
+        ):
             seen['deadline'] = deadline
             return []
 
@@ -207,16 +209,18 @@ class TestDeadlineTaxonomy:
         base = {
             'available': True,
             'found': True,
-            'score': 50.0,
+            'verdictScore': 50.0,
+            'coverage': 'malicious-evidenced',
             'level': 'HIGH',
             'sources': [],
             'factors': [],
         }
         monkeypatch.setattr(wi, 'call_explain', lambda cfg, ioc: dict(base))
         monkeypatch.setattr(wi, 'fetch_flags', lambda cfg, ioc, t: {})  # node exists, no flags
+        monkeypatch.setattr(wi, 'build_threat_context', lambda cfg, ioc, trunc: None)
 
         def fragments_raising(exc):
-            def _f(cfg, ioc, ioc_type, flags, notes):
+            def _f(cfg, ioc, ioc_type, node):
                 raise exc
 
             return _f

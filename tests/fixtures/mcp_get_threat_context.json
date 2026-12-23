@@ -1,0 +1,116 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"success\":true,\"columns\":[\"indicator\",\"type\",\"found\",\"feeds\",\"tags\",\"signals\",\"actors\",\"techniques\",\"coverage\",\"truncated\",\"advisory\"],\"rows\":[{\"indicator\":\"coachandcook.at\",\"type\":\"domain\",\"found\":true,\"feeds\":[{\"feedId\":\"hagezi-tif-full\",\"name\":\"Hagezi TIF Full\",\"category\":\"malware-distribution\",\"isThreat\":true,\"isPopularity\":false,\"inCatalogue\":true,\"attributionOnly\":false,\"listingClass\":\"threat\",\"firstSeen\":1787755787000,\"lastSeen\":1795390797000}],\"tags\":[{\"name\":\"misp-galaxy:mitre-attack-pattern=\\\"Connection Proxy - T1090\\\"\",\"namespace\":null,\"predicate\":null,\"value\":null},{\"name\":\"misp-galaxy:mitre-attack-pattern=\\\"Data Obfuscation - T1001\\\"\",\"namespace\":null,\"predicate\":null,\"value\":null}],\"signals\":[],\"actors\":[{\"id\":\"G0016\",\"name\":\"APT29\"}],\"techniques\":[{\"id\":\"T1003.002\",\"name\":\"Security Account Manager\",\"actors\":[\"APT29\"]},{\"id\":\"T1003.004\",\"name\":\"LSA Secrets\",\"actors\":[\"APT29\"]}],\"coverage\":{\"feeds\":\"present\",\"tags\":\"present\",\"signals\":\"none\",\"actors\":\"present\",\"techniques\":\"present\",\"feedClasses\":\"present\"},\"truncated\":[\"techniques\"],\"advisory\":null}],\"advisories\":[{\"kind\":\"context-truncated\",\"message\":\"whisper.context cut techniques for coachandcook.at at the per-axis cap (feeds 64, tags 64, signals 32, actors 32, techniques 64). The listed entries are real; the list is not complete. Query the edge directly (e.g. MATCH (i {name: $x})-[:TAGGED_AS]->(t) RETURN t) for the full set.\",\"queried\":\"coachandcook.at\",\"resolved\":\"techniques\"}],\"evidence\":{\"cypher\":\"CALL whisper.context($indicator)\",\"params\":{\"indicator\":\"coachandcook.at\"},\"rowCount\":1,\"asOf\":\"2026-12-23T00:16:01Z\",\"engineVersion\":\"trimmed\"}}"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "success": true,
+      "columns": [
+        "indicator",
+        "type",
+        "found",
+        "feeds",
+        "tags",
+        "signals",
+        "actors",
+        "techniques",
+        "coverage",
+        "truncated",
+        "advisory"
+      ],
+      "rows": [
+        {
+          "indicator": "coachandcook.at",
+          "type": "domain",
+          "found": true,
+          "feeds": [
+            {
+              "feedId": "hagezi-tif-full",
+              "name": "Hagezi TIF Full",
+              "category": "malware-distribution",
+              "isThreat": true,
+              "isPopularity": false,
+              "inCatalogue": true,
+              "attributionOnly": false,
+              "listingClass": "threat",
+              "firstSeen": 1787755787000,
+              "lastSeen": 1795390797000
+            }
+          ],
+          "tags": [
+            {
+              "name": "misp-galaxy:mitre-attack-pattern=\"Connection Proxy - T1090\"",
+              "namespace": null,
+              "predicate": null,
+              "value": null
+            },
+            {
+              "name": "misp-galaxy:mitre-attack-pattern=\"Data Obfuscation - T1001\"",
+              "namespace": null,
+              "predicate": null,
+              "value": null
+            }
+          ],
+          "signals": [],
+          "actors": [
+            {
+              "id": "G0016",
+              "name": "APT29"
+            }
+          ],
+          "techniques": [
+            {
+              "id": "T1003.002",
+              "name": "Security Account Manager",
+              "actors": [
+                "APT29"
+              ]
+            },
+            {
+              "id": "T1003.004",
+              "name": "LSA Secrets",
+              "actors": [
+                "APT29"
+              ]
+            }
+          ],
+          "coverage": {
+            "feeds": "present",
+            "tags": "present",
+            "signals": "none",
+            "actors": "present",
+            "techniques": "present",
+            "feedClasses": "present"
+          },
+          "truncated": [
+            "techniques"
+          ],
+          "advisory": null
+        }
+      ],
+      "advisories": [
+        {
+          "kind": "context-truncated",
+          "message": "whisper.context cut techniques for coachandcook.at at the per-axis cap (feeds 64, tags 64, signals 32, actors 32, techniques 64). The listed entries are real; the list is not complete. Query the edge directly (e.g. MATCH (i {name: $x})-[:TAGGED_AS]->(t) RETURN t) for the full set.",
+          "queried": "coachandcook.at",
+          "resolved": "techniques"
+        }
+      ],
+      "evidence": {
+        "cypher": "CALL whisper.context($indicator)",
+        "params": {
+          "indicator": "coachandcook.at"
+        },
+        "rowCount": 1,
+        "asOf": "2026-12-23T00:16:01Z",
+        "engineVersion": "trimmed"
+      }
+    }
+  }
+}

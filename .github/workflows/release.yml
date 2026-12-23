@@ -16,6 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The version travels in both user agents, so a tag that disagrees would ship a bundle whose
+      # requests name another release. Read as text: importing the module leaves __pycache__ in the
+      # directory that is packaged below.
+      - name: Check that the tag matches CONNECTOR_VERSION
+        run: |
+          set -eu
+          version="$(sed -n "s/^CONNECTOR_VERSION = '\(.*\)'$/\1/p" integrations/whisper/whisper_client.py)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match CONNECTOR_VERSION '$version' in whisper_client.py"
+            exit 1
+          fi
+
       - name: Derive version
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"

@@ -5,7 +5,7 @@
 [tool.ruff]
 target-version = "py310"
 line-length = 110
-include = ["integrations/whisper/*.py", "tests/*.py", "tests/e2e/*.py", "dev/wazuh-5-spike/*.py"]
+include = ["integrations/whisper/*.py", "tests/*.py", "tests/e2e/*.py", "tests/contract/*.py", "dev/wazuh-5-spike/*.py"]
 
 [tool.ruff.lint]
 extend-select = ["I", "UP", "B"]
@@ -20,4 +20,7 @@ quote-style = "single"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# tests/contract calls the live API, so it only runs when it is named: `pytest tests/contract`
+# (.github/workflows/contract.yml does that weekly). The other names are pytest's own defaults.
+norecursedirs = ["contract", "*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]
 addopts = "-ra"

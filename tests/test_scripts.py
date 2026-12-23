@@ -4,8 +4,12 @@ These scripts run as root on a manager and edit ossec.conf, so they can't rely o
 integration testing alone — a few structural guardrails catch regressions in CI.
 """
 
+import os
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 WHISPER = ROOT / 'integrations' / 'whisper'
@@ -80,16 +84,11 @@ class TestSafetyInvariants:
 
     def test_loop_guard_lists_all_emitted_groups(self):
         """The --group loop-guard must reject every group the enrichment rules carry."""
-        t = _text(INSTALL)
-        for g in (
-            'whisper_enrichment',
-            'whisper_known_bad',
-            'whisper_suspicious',
-            'whisper_known_good',
-            'whisper_unknown',
-            'whisper_c2',
-        ):
-            assert g in t
+        root = ET.parse(INSTALL.parent / 'whisper_rules.xml').getroot()
+        emitted = root.get('name') + ''.join(g.text for g in root.iter('group') if g is not root)
+        guard = next(line for line in _text(INSTALL).splitlines() if line.startswith('EMITTED_GROUPS='))
+        guarded = set(guard.split('"')[1].split())
+        assert {g for g in emitted.split(',') if g} <= guarded
 
     def test_dev_precondition_covers_test_rule(self):
         """--dev copies whisper_test_rules.xml, so it must be added to the existence
@@ -122,3 +121,70 @@ class TestSafetyInvariants:
         u = _text(UNINSTALL)
         for f in ('whisper_client.py', 'whisper-investigate', 'whisper-investigate.py'):
             assert f in u, f
+
+
+WAZUH5_DOC_URL = 'https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/wazuh-5.md'
+
+
+class TestWazuh5Detection:
+    """#69: a 5.x manager is refused with a message that says so, before anything is changed."""
+
+    @staticmethod
+    def _executable(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\nexit 0\n')
+        path.chmod(0o755)
+
+    @staticmethod
+    def _run(tmp_path, *, as_root=False):
+        """Run install.sh against the fake layout. `id` can be faked, so the root-only checks are
+        reachable; `curl` always is, so a regression cannot reach a real indexer."""
+        bindir = tmp_path / 'fakebin'
+        bindir.mkdir()
+        curl_log = tmp_path / 'curl-called'
+        (bindir / 'curl').write_text(f'#!/bin/sh\n: > "{curl_log}"\nexit 7\n')
+        (bindir / 'curl').chmod(0o755)
+        if as_root:
+            (bindir / 'id').write_text('#!/bin/sh\necho 0\n')
+            (bindir / 'id').chmod(0o755)
+        env = {
+            **os.environ,
+            'PATH': f'{bindir}:{os.environ["PATH"]}',
+            'WAZUH_PATH': str(tmp_path / 'ossec'),
+            'WAZUH5_PATH': str(tmp_path / 'wazuh-manager'),
+        }
+        r = subprocess.run(['sh', str(INSTALL)], capture_output=True, text=True, env=env, timeout=30)
+        return r, curl_log.exists()
+
+    @pytest.mark.parametrize('with_wazuh_control', [False, True])
+    def test_refuses_a_5x_manager(self, tmp_path, with_wazuh_control):
+        self._executable(tmp_path / 'wazuh-manager' / 'bin' / 'wazuh-manager-control')
+        if with_wazuh_control:  # a 5.x agent on the same host
+            self._executable(tmp_path / 'ossec' / 'bin' / 'wazuh-control')
+            (tmp_path / 'ossec' / 'etc').mkdir()
+            (tmp_path / 'ossec' / 'etc' / 'ossec.conf').write_text('<ossec_config>\n</ossec_config>\n')
+        before = sorted(tmp_path.rglob('*'))
+
+        r, curl_called = self._run(tmp_path, as_root=True)
+
+        assert r.returncode == 1
+        assert 'Wazuh 5.x' in r.stderr
+        assert 'Wazuh 4.x only' in r.stderr
+        assert WAZUH5_DOC_URL in r.stderr
+        assert 'wazuh-control not found' not in r.stderr
+        assert not curl_called
+        assert [p for p in sorted(tmp_path.rglob('*')) if 'fakebin' not in p.parts] == before
+
+    def test_5x_message_comes_before_the_root_check(self, tmp_path):
+        self._executable(tmp_path / 'wazuh-manager' / 'bin' / 'wazuh-manager-control')
+        r, _ = self._run(tmp_path)
+        assert r.returncode == 1
+        assert 'Wazuh 5.x' in r.stderr
+        assert 'must run as root' not in r.stderr
+
+    def test_neither_layout_keeps_the_wazuh_control_message(self, tmp_path):
+        r, curl_called = self._run(tmp_path, as_root=True)
+        assert r.returncode == 1
+        assert f'wazuh-control not found under {tmp_path / "ossec"}' in r.stderr
+        assert 'Wazuh 5.x' not in r.stderr
+        assert not curl_called

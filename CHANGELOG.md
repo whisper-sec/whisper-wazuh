@@ -5,6 +5,104 @@ All notable changes to whisper-wazuh. The format loosely follows
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-23
+
+Repairs the on-demand CLI and enrichment without an API key, takes the verdict from the graph's own
+assessment, and adds file hash, CVE, JA3 and URL lookups. **Some field values and rules change**: read
+[Upgrading](docs/installation.md#upgrading) before you update dashboards, saved searches or your own
+rules.
+
+### Added
+
+- **File hash, CVE and JA3 lookups.** The connector reads `syscheck.sha256_after`,
+  `data.vulnerability.cve` (not for `Solved` alerts) and `data.tls.ja3.hash`. Each costs one query.
+  They run for alerts in the trigger groups `syscheck`, `vulnerability-detector` and `suricata`, so
+  nothing changes for an existing install that watches none of these. File integrity can cause many
+  lookups on a busy manager; see
+  [how to narrow it](docs/installation.md#adding-file-hashes-cves-and-ja3).
+- **Full URL lookups**, off by default (`extra_enrichments: ["url_lookup"]`). They can find a malicious
+  file on a trusted host. The user name, password, path parameters (such as `;jsessionid=`), query
+  string and fragment are removed before the URL
+  is sent.
+- **Threat actors and ATT&CK techniques** in `data.whisper.threat_context`, for `suspicious` and
+  `known_bad` IPs and domains. Attribution data is sparse, so a missing list does not mean "no actor".
+- **Domain age** in `whois.created` and `whois.age_days`.
+- `whois.registrar_id`, `whois.previous_registrar_id` and `asn.org`.
+- **New rules:** 100507 (domain registered in the last 30 days, level 8), 100508 (named threat actor,
+  level 12), 100550 (CVE known to be exploited, level 12) and 100551 (CVE rated HIGH or CRITICAL without
+  known exploitation, level 3). 100507 and 100508 replace the alert of the verdict rule they refine.
+- **A log line when the query limit is used up.** `integrations.log` gets one
+  `error class=rate-limit` line per run, with debug off too. Without a key it names the limits and where
+  to get a free key.
+- `whisper-investigate` accepts ASNs and network prefixes for the investigations that take them.
+- The documentation states the limits without an API key, recommends a dedicated key for steady use, and
+  lists [what each indicator type sends to Whisper](docs/installation.md#what-is-sent-to-whisper).
+
+### Changed
+
+- **The verdict follows the graph's own assessment** instead of a feed list frozen in July 2026. Sites
+  such as GitHub and public resolvers such as `8.8.8.8`, which the graph has assessed as clean, are now
+  `known_good` and no longer `suspicious` or `unknown`. Hosts with evidence against them are never below
+  `suspicious`. See [the gates](docs/whisper-to-wazuh-mapping.md#6-explain--verdict--level--rule-level).
+- **`threat_feed.categories` holds the graph's category slugs** (`c2`, `phishing`, `tor`,
+  `blacklists`) and no longer names such as `C2 Servers`. Update filters that use the old names.
+- **`risk_score` is the graph's reconciled score.** It can be lower than before for hosts that an
+  allowlist vouches for. Review thresholds.
+- **`asn.reputation` holds `score` and `category`** in place of the four older scores.
+- **`prefix` and `prefix_threat` describe the prefix announced in BGP**, so they can differ from older
+  alerts for the same IP.
+- **Web links and look-alike domains are opt-in.** Add `"links"` and `"variants"` to
+  `extra_enrichments` to keep `data.whisper.links` and `data.whisper.variants`.
+- **Fewer queries per alert:** at most 6 for a domain (was 23) and 4 for an IP.
+- **Rule 100504 says "no threat verdict for …"** instead of "no graph data for …", which was wrong for
+  indicators the graph knows.
+- **`whisper-investigate --format json` returns a new result object** with `markdown`, `coverage`,
+  `complete` and `steps`. The old `derived` block is gone.
+- **`whisper-investigate --workflow indicator-enrichment` returns the threat context** (feeds, actors,
+  techniques and tags). The enrichment profile it used to return is now the default report.
+- **Domain investigations such as `attack-surface` refuse an IP address** and say which kinds they take.
+- `schema_version` is `1.1`. The full list of changed fields is in
+  [the mapping](docs/whisper-to-wazuh-mapping.md#45-what-changed-in-11).
+
+### Fixed
+
+- **`whisper-investigate` works again.** It called a tool that the Whisper server no longer has, so every
+  investigation failed with `Unknown tool`. Each `--workflow` name now calls its own tool, and an unknown
+  name is refused with the list of valid ones.
+- **IP enrichment without an API key has its network, prefix and location again.** The API refused the
+  old query for callers without a key, and the alert only said
+  `context enrichment degraded (query)`.
+- **Rule 100506 had stopped matching.** It looked for a Cobalt Strike JARM fingerprint, and the graph no
+  longer holds JARM fingerprints. It now fires on any named malware family, shows the family in the
+  text, and is level 7 (was 12), because unrelated servers can share a TLS fingerprint.
+- **City and registrar are readable names** and no longer ids such as `geoname:2950159` and `iana:292`.
+  Searches on the old ids need `whois.registrar_id` or the new names.
+- **`permalink` opens the Whisper console** (a free account is needed) instead of a page that returned
+  404. It is set for IPs and domains only.
+- **Withheld WHOIS contact data is no longer shown as an empty list.** The fields are left out, and
+  `unmapped_summary` says that the plan does not include them.
+- **The installer recognises a Wazuh 5.x manager** and stops before it changes anything, with a message
+  that says the bundle supports 4.x only. It used to report `wazuh-control not found`.
+
+### Wazuh 5.0
+
+- [The assessment](docs/wazuh-5.md) was repeated on the 5.0.0 release. **The bundle does not work on
+  Wazuh 5.0**; stay on 4.x.
+
+### Security
+
+- **A key file with more than one line no longer puts the API key in `ossec.log`.** Versions up to 1.2.2
+  failed on such a file, and Wazuh logged the error together with the key. The connector now reads the
+  first line only and never repeats a key it cannot use. If enrichment never worked for you, search
+  `ossec.log` for `Invalid header value`, and replace the key if you find it there.
+- **Text after `%` in an IPv6 address is dropped.** It was sent to Whisper as part of the address.
+- **A line break in an alert field can no longer start a new line in `integrations.log`.**
+
+### Removed
+
+- The connector's built-in feed-to-category table. Categories come from the graph.
+- `asn.reputation.threatDensityScore`, `graphMetricsScore`, `historicalScore` and `prefixAgeScore`.
+
 ## [1.2.2] — 2026-11-13
 
 ### Fixed
@@ -128,7 +226,8 @@ interpreter); bring your own Whisper API key.
   [acceptance criteria](docs/mvp-acceptance-criteria.md), and a captured
   [scenario](docs/scenarios/01-tor-ip-enrichment.md).
 
-[Unreleased]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.1.0...v1.2.0

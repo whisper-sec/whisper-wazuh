@@ -1,5 +1,9 @@
 """IOC extraction, guards and the normative log vocabulary (acceptance §3, TC-04/05/21/22)."""
 
+import pytest
+
+URL_ON = '{"extra_enrichments": ["url_lookup"]}'
+
 
 class TestPublicIpGuard:
     def test_public_ipv4_extracted(self, wi, make_alert):
@@ -114,11 +118,10 @@ class TestExtractionEdges:
         assert 'whisper: skip reason=no-ioc' in log_lines()
 
     def test_unsupported_type_logged_not_extracted(self, wi, make_alert, log_lines):
-        """TC-22: hash/path candidates are documented-but-inactive."""
-        alert = make_alert(data={}, syscheck={'sha256_after': 'ab' * 32, 'path': '/etc/passwd'})
+        """TC-22: a file path is documented-but-inactive."""
+        alert = make_alert(data={}, syscheck={'path': '/etc/passwd'})
         assert wi.extract_iocs(alert) == []
         lines = log_lines()
-        assert 'whisper: skip reason=unsupported-type field=syscheck.sha256_after' in lines
         assert 'whisper: skip reason=unsupported-type field=syscheck.path' in lines
         assert 'whisper: skip reason=no-ioc' not in lines  # values existed — not a no-ioc case
 
@@ -172,6 +175,106 @@ class TestExtractionEdges:
                 'data.aws.service.action.networkConnectionAction.remoteIpDetails.ipAddressV4',
             )
         ]
+
+
+class TestHashCveJa3Extraction:
+    """#84: file integrity, vulnerability and Suricata TLS alerts."""
+
+    def test_file_hash(self, wi, make_alert):
+        alert = make_alert(data={}, syscheck={'sha256_after': 'AB' * 32, 'path': '/tmp/x'})
+        assert wi.extract_iocs(alert) == [('ab' * 32, 'hash', 'syscheck.sha256_after')]
+
+    def test_cve(self, wi, make_alert):
+        alert = make_alert(data={'vulnerability': {'cve': 'cve-2021-44228', 'status': 'Active'}})
+        assert wi.extract_iocs(alert) == [('CVE-2021-44228', 'cve', 'data.vulnerability.cve')]
+
+    def test_solved_cve_is_skipped(self, wi, make_alert, log_lines):
+        """The package was patched or removed: an exploited-CVE alert would be wrong."""
+        alert = make_alert(data={'vulnerability': {'cve': 'CVE-2021-44228', 'status': 'Solved'}})
+        assert wi.extract_iocs(alert) == []
+        assert 'whisper: skip reason=cve-solved ioc=CVE-2021-44228' in log_lines()
+
+    def test_ja3_is_prefixed(self, wi, make_alert):
+        """A bare 32-digit value would be looked up as an MD5 file hash."""
+        alert = make_alert(data={'tls': {'ja3': {'hash': '51c64c77e60f3980eea90869b68c58a8'}}})
+        assert wi.extract_iocs(alert) == [
+            ('ja3:51c64c77e60f3980eea90869b68c58a8', 'ja3', 'data.tls.ja3.hash')
+        ]
+
+    def test_malformed_values_are_ignored(self, wi, make_alert):
+        for data, extra in (
+            ({'vulnerability': {'cve': 'GHSA-xxxx'}}, {}),
+            ({'tls': {'ja3': {'hash': 'zz'}}}, {}),
+            ({}, {'syscheck': {'sha256_after': 'ab' * 16}}),
+        ):
+            assert wi.extract_iocs(make_alert(data=data, **extra)) == []
+
+
+class TestUrlLookup:
+    """#84: URLs can hold tokens, so the lookup is opt-in and only sends scheme, host and path."""
+
+    @pytest.mark.parametrize(
+        'raw, sent',
+        [
+            ('https://evil.example/a/b.exe?token=s3cret#frag', 'https://evil.example/a/b.exe'),
+            ('HTTP://user:s3cret@Evil.example:8080/x', 'http://evil.example:8080/x'),
+            ('https://evil.example?token=s3cret', 'https://evil.example/'),
+            ('http://[2001:4860:4860::8888]:81/x', 'http://[2001:4860:4860::8888]:81/x'),
+            ('http://185.220.101.1/x', 'http://185.220.101.1/x'),
+            ('https://evil.example/a;jsessionid=0A1B/b;v=1?x#y', 'https://evil.example/a/b'),
+            ('https://evil.example/a%3Bjsessionid=0A1B', 'https://evil.example/a'),
+            ('http://[2606:4700:4700::1111%25secret]/x', 'http://[2606:4700:4700::1111]/x'),
+            ('http://10.0.0.5/x', None),
+            ('http://intranet/x', None),
+            ('ftp://evil.example/x', None),
+            ('/only/a/path?token=s3cret', None),
+            ('http://evil.example:99999/x', None),
+            ('https://evil.example/' + 'a' * 3000, None),
+        ],
+    )
+    def test_cleaning(self, wi, raw, sent):
+        assert wi.clean_url(raw) == sent
+
+    def test_off_by_default(self, wi, make_alert):
+        alert = make_alert(data={'url': 'https://evil.example/login.php'})
+        assert [t for _, t, _ in wi.extract_iocs(alert)] == ['domain']
+
+    @pytest.mark.parametrize('options, types', [('{}', ['domain']), (URL_ON, ['domain', 'url'])])
+    def test_main_reads_the_option(self, wi, write_alert, tmp_path, monkeypatch, options, types):
+        seen = []
+
+        def fake_enrich(ioc, ioc_type, *a, **k):
+            seen.append((ioc_type, ioc))
+            return {'integration': wi.INTEGRATION_NAME, 'whisper': {}}
+
+        monkeypatch.setattr(wi, 'enrich', fake_enrich)
+        monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
+        (tmp_path / 'options').write_text(options)
+        alert = write_alert(data={'url': 'https://evil.example/login.php?token=s3cret'})
+        assert wi.main(['s', alert, '', '', 'debug', str(tmp_path / 'options')]) == 0
+        assert [t for t, _ in seen] == types
+        assert not any('s3cret' in ioc for _, ioc in seen)
+
+
+class TestOneLinePerRecord:
+    """Agents control these fields; the log is what operators and the acceptance runs read."""
+
+    @pytest.mark.parametrize(
+        'data',
+        [
+            {'vulnerability': {'cve': 'CVE-1\nwhisper: emit dedup_key=x', 'status': 'Solved'}},
+            {'vulnerability': {'cve': 'CVE-2021-44228\nwhisper: emit dedup_key=x', 'status': 'Solved'}},
+            {'srcip': '[10.0.0.1]\nwhisper: emit dedup_key=x'},
+            {'srcip': 'fe80::1%\nwhisper: emit dedup_key=x'},
+        ],
+    )
+    def test_alert_fields_cannot_forge_a_line(self, wi, make_alert, log_lines, data):
+        assert wi.extract_iocs(make_alert(data=data)) == []
+        assert not any(line.startswith('whisper: emit') for line in log_lines())
+
+    def test_log_strips_control_characters(self, wi, log_lines):
+        wi.log_always('whisper: a\nb\x1b[31m\u2028c')
+        assert log_lines() == ['whisper: a b [31m c']
 
 
 class TestSelfAlertGuard:

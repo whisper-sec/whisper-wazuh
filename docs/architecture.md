@@ -5,7 +5,8 @@
 Wazuh is a SIEM — it collects logs, turns them into alerts, and shows them to analysts. This
 project bolts threat intelligence onto that: when an alert mentions a public IP or domain, we
 ask the **Whisper infrastructure graph** what it knows about that indicator, and write the answer
-back into Wazuh as a new, graded alert.
+back into Wazuh as a new, graded alert. File hashes, CVE ids, JA3 fingerprints and full URLs work the
+same way once you turn them on.
 
 There are two ways to use that enrichment:
 
@@ -22,10 +23,12 @@ And there's a **second tier** for Whisper customers who run agents on the platfo
   outside world *in*, the log source brings your own activity *out*. See
   [its section below](#the-agent-activity-log-source-the-keyed-tier).
 
-**Keyless vs keyed.** The enrichment connector queries the **public** Whisper graph, so it needs
-**no API key** — install it and it works. The CLI and the log source read your tenant's **private**
-data (heavier investigation workflows; your own agents' activity), so those need a Whisper API key —
-get one or compare tiers at [whisper.security/pricing](https://www.whisper.security/pricing).
+**Keyless vs keyed.** The enrichment connector queries the **public** Whisper graph, so it works
+without an API key. A caller without a key gets 100 queries an hour and 500 a day, which is about 16 to
+20 domains or 25 to 33 IPs an hour. For steady use, add a key: a free one allows 2,000 an hour. The CLI
+(deep investigations) and the log source (your own agents' activity) always need a key. Get one or
+compare plans at [whisper.security/pricing](https://www.whisper.security/pricing), and see
+[limits without a key](installation.md#limits-without-a-key).
 
 All of it is plain Python using only the standard library, running on the Python that already ships
 with Wazuh. No extra services, no database of our own, nothing to `pip install` on the manager.
@@ -87,13 +90,17 @@ This is the important flow — the numbered steps from the picture, spelled out:
      and runs  /var/ossec/integrations/custom-whisper  with the alert JSON
 
   3. The connector EXTRACTS the indicator
-     - pulls IPs/domains from known fields (data.srcip, data.dns.rrname, …)
+     - pulls IPs/domains from known fields (data.srcip, data.dns.rrname, …), and
+       file hashes, CVE ids and JA3 values from alerts in the groups you added
      - SKIPS private/reserved IPs (10.x, 192.168.x, TEST-NET) — nothing to look up
 
-  4. The connector ENRICHES it against the Whisper graph  (HTTPS, with your key)
-     - explain()  → the threat read: which feeds list it, at what level
-     - context    → ASN, prefix + its own threat listing, geo, and for domains
-                    DNS / WHOIS / SPF / web links
+  4. The connector ENRICHES it against the Whisper graph  (HTTPS, with your key if set)
+     - explain()  → the threat read: coverage, level, and which feeds list it
+     - context    → ASN, announced prefix + its own threat reading, geo, and for
+                    domains DNS / WHOIS / SPF / age
+     - actors     → named threat actors and ATT&CK techniques, only when the
+                    verdict is suspicious or known_bad
+     At most 6 queries for a domain, 4 for an IP, 1 for anything else
 
   5. The connector DECIDES a verdict from the EVIDENCE  (not the raw score)
      unknown  →  known_good  →  known_bad  →  suspicious, by ordered gates
@@ -125,19 +132,20 @@ The connector is cheap and automatic. Sometimes an analyst wants to go deep on o
 instead. That's the CLI:
 
 ```
-   analyst  ──►  whisper-investigate theblackservicenetwork.com
+   analyst  ──►  whisper-investigate evil.example
                        │
-                       │  runs a heavy Whisper WORKFLOW (dozens of steps:
-                       │  related domains, real servers behind CDNs, abuse history…)
+                       │  calls one named investigation TOOL (many steps:
+                       │  related domains, hosting, abuse history…)
                        ▼
                  a full Markdown / JSON report
-                 (verdict, ranked findings, the evidence behind each)
+                 (the findings, what was covered, what was left out)
 ```
 
-One wrinkle we found the hard way: those workflows aren't on Whisper's REST API — they only run
-through Whisper's **MCP server**. So the CLI is a small MCP client. It shares `whisper_client`
-with the connector so the tricky bits (the request headers the WAF wants, TLS handling, retries)
-live in exactly one place.
+These investigations aren't on Whisper's REST API. They are named tools on Whisper's **MCP server**,
+such as `investigate_indicator` and `map_attack_surface`. So the CLI is a small MCP client that maps
+each `--workflow` name to its tool ([mapping §13](whisper-to-wazuh-mapping.md#13-on-demand-investigations--whisper-investigate-milestone-2--33)).
+It shares `whisper_client` with the connector so the tricky bits (the request headers the WAF wants,
+TLS handling, errors) live in exactly one place.
 
 ---
 
@@ -189,7 +197,7 @@ the admin how-to is in [installation.md](installation.md#the-agent-activity-log-
 | `whisper-investigate` + `whisper-investigate.py` | The on-demand analyst CLI (the MCP client + the report renderer). |
 | `whisper-logs` + `whisper-logs.py` | The agent-activity poller (keyed tier). Reuses the connector's client/auth/dedup/socket via import; scheduled by a 60s wodle. Installed only with `--logs`. |
 | `whisper_agent_rules.xml` | Turns the poller's `data.whisper_agent.*` events into alerts (dns refused→6, allow→3, conn→3, alloc→4, gap→8). Group `whisper_agent_activity`, disjoint from enrichment. |
-| `whisper_rules.xml` | Turns a verdict into an alert level (known_bad→12, suspicious→7, …). Without these, the enrichment is just a decoded event with no severity. |
+| `whisper_rules.xml` | Turns a verdict into an alert level (known_bad→12, suspicious→7, …), with rules for new domains, named threat actors, malware TLS fingerprints and exploited CVEs. Without these, the enrichment is just a decoded event with no severity. |
 | `whisper-template.json` | Registers the field *types* on the indexer, so `data.whisper.*` numbers/booleans index correctly (analysisd stringifies everything on the way through). |
 | `dedup.db` (SQLite) | A small cache so the same indicator isn't re-looked-up on every alert within a TTL. |
 | `install.sh` / `uninstall.sh` | Do the manual "copy files, patch ossec.conf, push the template, restart, verify" dance safely (with rollback), so you don't have to. |
@@ -206,10 +214,12 @@ in-flight alert to edit, and mutating alert history would be a bad idea anyway (
 tamper-evident audit trail). So enrichment is a new, linked alert. Idiomatic Wazuh.
 
 **The verdict comes from evidence, never from the score.**
-A high threat score doesn't make something "bad." A Tor exit node scores HIGH but the feeds
-listing it are Tor/anonymizer categories — that's `suspicious`, not `known_bad`. An
-allow-listed IP that *also* shows up on a blacklist gets downgraded — trust never overrides
-threat. This is the core design property, and it's what the acceptance suite checks.
+A high threat score doesn't make something "bad." A Tor exit node is on many lists, but they are
+blocklist, spam and Tor categories, so it is `suspicious` and not `known_bad`. The graph's own coverage
+answer is read first: a public resolver or a large file-hosting site that shows up on a threat list,
+and that the graph has assessed as clean, is `known_good` with the listings kept as evidence. An
+indicator the graph has not assessed is `unknown`, never `known_good`. This is the core design property,
+and it's what the acceptance suite checks.
 
 **Everything is stdlib-only, on Wazuh's own Python.**
 No dependencies to install on the manager, no side services, no database of ours. It uses
@@ -222,8 +232,9 @@ own (env var for containers, a `640 root:wazuh` key file for VMs). It's delibera
 `ossec.conf` so it can't leak into a process command line.
 
 **Heavy fields are opt-in; benign infrastructure stays quiet.**
-Most enrichment fields are cheap and always on. A few (like the Cobalt-Strike TLS-fingerprint
-signal) are opt-in because they're narrow. And every field is signal-gated — a clean IP doesn't
+The default lookups fit inside the limits of a caller without a key. TLS fingerprints, web links,
+look-alike domains and full-URL lookups are opt-in, because they cost more queries, cover few
+indicators or send more. And every field is signal-gated — a clean IP doesn't
 sprout empty threat blocks. We dropped several proposed fields entirely because, against the
 live graph, they'd have misled an analyst more than helped.
 
@@ -231,18 +242,24 @@ live graph, they'd have misled an analyst more than helped.
 
 ## What an enrichment looks like
 
-The connector writes one `data.whisper.*` object. Real capture for the Tor IP:
+The connector writes one `data.whisper.*` object. For the Tor IP, with graph values read on
+2026-12-23:
 
 ```json
 "whisper": {
+  "schema_version": "1.1",
   "ioc": "185.220.101.1", "type": "ipv4",
-  "verdict": "suspicious", "risk_score": 7.46, "level": "HIGH",
-  "asn": { "number": 60729, "country": "DE" },
+  "verdict": "suspicious", "risk_score": 22.5, "level": "MEDIUM",
+  "asn": { "number": 60729, "name": "TORSERVERS-NET", "org": "Stiftung Erneuerbare Freiheit", "country": "DE",
+           "reputation": { "score": 50.0, "category": "SUSPICIOUS" } },
   "prefix": "185.220.101.0/24",
-  "prefix_threat": { "level": "CRITICAL", "score": 14, "is_threat": true, "threat_neighbor_count": 151 },
-  "geo": { "country": "DE", "city": "Brandenburg, DE" },
-  "threat_feed": { "feeds": ["dan-tor-exit", "…"], "flags": ["isThreat","isTor","isSpam"], "sources_count": 6 },
-  "tags": ["tor", "anonymizer", "spam"],
+  "prefix_threat": { "level": "LOW", "score": 2.4, "is_threat": true, "threat_neighbor_count": 182 },
+  "geo": { "country": "DE", "city": "Berlin (Charlottenburg-Wilmersdorf), DE" },
+  "threat_feed": { "feeds": ["tor-exit-nodes", "…"], "categories": ["blacklists", "proxies", "spam", "tor"],
+                   "flags": ["isThreat", "isSpam", "isBlacklist", "isTor", "isAnonymizer"], "sources_count": 8 },
+  "tags": ["anonymizer", "blacklist", "spam", "threat", "tor"],
+  "coverage": { "granularity": "ipv4", "data_coverage": "ambiguous" },
+  "permalink": "https://console.whisper.security/investigate?q=185.220.101.1",
   "source_ref": { "rule_id": "5710", "field_path": "data.srcip" },
   "dedup_key": "ipv4|185.220.101.1|000"
 }
