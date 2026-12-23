@@ -233,6 +233,123 @@ class TestHttpClient:
         assert sleeps == [wc.BACKOFF_BASE]  # 0.5s, not 1.0s
 
 
+class TestWhereTheKeyMayGo:
+    """The key goes to an https URL or to this host, whatever path sends it (_http_post)."""
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'http://relay.example.com',
+            'HTTP://relay.example.com:8080/whisper',
+            'http://10.0.0.5',
+            'http://0.0.0.0',
+            'http://localhost.example.com',
+            'http://127.0.0.1.example.com',
+            'http://localhost@relay.example.com',
+        ],
+    )
+    def test_plain_http_is_refused_with_a_key_only(self, wc, opened, url):
+        with pytest.raises(wc.WhisperAuthError):
+            wc.execute_query(url, 'the-key', 'RETURN 1')
+        assert opened == []
+        if '@' not in url:
+            assert wc.execute_query(url, None, 'RETURN 1') == [] and len(opened) == 1
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'ftp://relay.example.com',
+            'file:///etc/passwd',
+            'relay.example.com',
+            'https://',
+            'https://[',
+            'https://user:s3cret@relay.example.com',
+            'https://relay.example.com/x?token=s3cret and more',
+        ],
+    )
+    @pytest.mark.parametrize('key', ['the-key', None])
+    def test_unusable_url_is_refused_and_not_quoted(self, wc, opened, url, key):
+        with pytest.raises(wc.WhisperAuthError) as err:
+            wc.execute_query(url, key, 'RETURN 1')
+        assert opened == [] and 's3cret' not in str(err.value)
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://relay.example.com',
+            'HTTPS://relay.example.com:8443/whisper',
+            'http://localhost:8080',
+            'http://127.0.0.1:8080',
+            'http://127.9.9.9',
+            'http://[::1]:8080',
+        ],
+    )
+    def test_https_and_loopback_carry_the_key(self, wc, opened, url):
+        assert wc.execute_query(url, 'the-key', 'RETURN 1') == []
+        assert [request.headers['X-api-key'] for request in opened] == ['the-key']
+
+    def test_loopback_does_not_go_through_a_proxy(self, wc, local_api, monkeypatch):
+        """A proxy named in the environment would carry the key off this host in clear text."""
+        monkeypatch.setenv('http_proxy', 'http://127.0.0.1:1')
+        for var in ('no_proxy', 'NO_PROXY'):
+            monkeypatch.delenv(var, raising=False)
+        assert wc.execute_query(local_api.url, 'the-key', 'RETURN 1', retries=0) == []
+        assert local_api.keys == ['the-key']
+
+
+class TestResponseBody:
+    def test_limit_is_16_mib(self, wc):
+        assert wc.MAX_RESPONSE_BYTES == 16 * 1024 * 1024
+
+    @pytest.mark.parametrize('status', [200, 400, 500])
+    def test_too_large_is_a_query_error(self, wc, local_api, monkeypatch, status):
+        monkeypatch.setattr(wc, 'MAX_RESPONSE_BYTES', 1000)
+        local_api.answer = (status, b' ' * 1001)
+        with pytest.raises(wc.WhisperQueryError, match='larger than'):
+            wc.execute_query(local_api.url, 'k', 'RETURN 1')
+        assert len(local_api.keys) == 1  # asking again would only read it again
+
+    def test_a_body_at_the_limit_is_read(self, wc, local_api, monkeypatch):
+        body = b'{"rows": []}'
+        monkeypatch.setattr(wc, 'MAX_RESPONSE_BYTES', len(body))
+        local_api.answer = (200, body)
+        assert wc.execute_query(local_api.url, 'k', 'RETURN 1') == []
+
+    @pytest.mark.parametrize('body', [b'{"rows": [', b''])
+    def test_dropped_connection_is_retried_as_transport(self, wc, local_api, monkeypatch, body):
+        """Reading in pieces must not turn a cut-off body into a bad answer."""
+        monkeypatch.setattr(wc.time, 'sleep', lambda s: None)
+        local_api.answer, local_api.announced = (200, body), 500
+        with pytest.raises(wc.WhisperTransportError, match='IncompleteRead'):
+            wc.execute_query(local_api.url, 'k', 'RETURN 1', retries=1)
+        assert len(local_api.keys) == 2
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            b'[]',
+            b'null',
+            b'"text"',
+            b'\xff\xfe',
+            b'[' * 200_000,
+            b'{"rows": {}}',
+            b'{"rows": [1]}',
+            b'{"rows": [null]}',
+        ],
+        ids=['list', 'null', 'string', 'bytes', 'nested', 'rows-object', 'rows-number', 'rows-null'],
+    )
+    def test_odd_json_is_a_query_error(self, wc, monkeypatch, body):
+        monkeypatch.setattr(wc, '_http_post', lambda *a, **k: (200, body, {}))
+        with pytest.raises(wc.WhisperQueryError):
+            wc.execute_query('u', 'k', 'RETURN 1')
+
+    def test_nested_429_body_is_still_a_rate_limit(self, wc, monkeypatch):
+        answer = (429, b'[' * 200_000, {'retry-after': '1800'})
+        monkeypatch.setattr(wc, '_http_post', lambda *a, **k: answer)
+        with pytest.raises(wc.WhisperRateLimitError):
+            wc.execute_query('u', 'k', 'RETURN 1')
+
+
 class TestKeyIsNeverRepeated:
     """A key http.client cannot send used to end up in ossec.log: the ValueError quotes it, and
     integratord logs the last line a failed integration prints."""
@@ -261,6 +378,21 @@ class TestKeyIsNeverRepeated:
             wc.execute_query('u', key, 'RETURN 1')
         assert 's3cret' not in str(err.value)
 
+    @pytest.mark.parametrize(
+        'status, body',
+        [
+            (400, 'no plan for s3cret-key'),
+            (429, json.dumps({'detail': 'limit of s3cret-key'})),
+            (200, json.dumps({'success': False, 'error': 'refused s3cret-key'})),
+        ],
+    )
+    def test_a_server_that_repeats_the_key(self, wc, monkeypatch, status, body):
+        answer = (status, body.encode(), {'retry-after': '1800'})
+        monkeypatch.setattr(wc, '_http_post', lambda *a, **k: answer)
+        with pytest.raises(wc.WhisperError) as err:
+            wc.execute_query('u', 's3cret-key', 'RETURN 1')
+        assert 's3cret' not in str(err.value) and '[key]' in str(err.value)
+
     def test_unreadable_bytes_do_not_crash(self, wc, tmp_path):
         (tmp_path / 'k').write_bytes('abc123'.encode('utf-16'))
         with pytest.raises(wc.WhisperAuthError):
@@ -272,6 +404,14 @@ class TestIpv6Zone:
         ip = wc.parse_ip('2606:4700:4700::1111%user=alice secret\nwhisper: emit forged')
         assert str(ip) == '2606:4700:4700::1111' and ip.is_global
         assert not wc.parse_ip('fe80::1%eth0').is_global
+
+
+class TestNat64:
+    def test_the_ipv4_address_is_the_indicator(self, wc):
+        """Behind NAT64 a public IPv4 peer is logged as IPv6, and nobody knows it by that name."""
+        assert str(wc.parse_ip('64:ff9b::185.220.101.1')) == '185.220.101.1'
+        assert not wc.parse_ip('64:ff9b::10.0.0.5').is_global
+        assert str(wc.parse_ip('64:ff9c::1')) == '64:ff9c::1'
 
 
 class TestReleaseVersion:

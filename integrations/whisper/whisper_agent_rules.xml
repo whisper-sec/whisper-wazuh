@@ -18,9 +18,14 @@
 -->
 <group name="whisper,whisper_agent_activity,">
 
-  <!-- Base classifier: level 0 = decode + tag only, no alert of its own -->
+  <!-- Base classifier: level 0 = decode + tag only, no alert of its own.
+       The location is where the poller's events come from: its spool file, or `custom-whisper` when
+       WHISPER_LOGS_SINK=socket (it sends through the connector). The integration field alone proves
+       nothing, because every JSON log can carry it. If you set WHISPER_LOGS_SPOOL, or Wazuh is not
+       installed in /var/ossec, put your spool path here, or no agent-activity alert is raised. -->
   <rule id="100510" level="0">
     <decoded_as>json</decoded_as>
+    <location type="pcre2">^(?:/var/ossec/logs/whisper-agent-activity\.json|custom-whisper)$</location>
     <field name="integration" type="pcre2">^whisper-logs$</field>
     <description>Whisper agent-activity event</description>
   </rule>

@@ -227,7 +227,8 @@ def tc_16():
     for verdict, level, rule, extra in events:
         whisper = {'verdict': verdict, 'level': level, 'ioc': 'x', **extra}
         ev = json.dumps({'integration': 'custom-whisper', 'whisper': whisper})
-        out = mgr(f"printf '%s\\n' '{ev}' | /var/ossec/bin/wazuh-logtest 2>&1")
+        # -l: rule 100500 only takes events from the connector's own location
+        out = mgr(f"printf '%s\\n' '{ev}' | /var/ossec/bin/wazuh-logtest -l custom-whisper 2>&1")
         need(f"id: '{rule}'" in out or f"'{rule}'" in out, f'{verdict}/{level}: rule {rule} not selected')
         need('Alert to be generated' in out, f'{verdict}: no alert generated')
         got.append(rule)
@@ -245,7 +246,7 @@ def tc_21():
 # TCs that are unit-tier or procedural — reported so the matrix is complete.
 MANUAL = {
     'TC-02': 'domain green path — needs a stable domain seed; run via inject_json + poll (add on demand)',
-    'TC-06': 'no-data domain — inject_json invalid domain; add on demand',
+    'TC-06': 'no-data domain — inject_json an unregistered name (.invalid is never sent); add on demand',
     'TC-08': 'evidence-based verdict — cross-artifact of TC-01 vs TC-07 (both pass here) + code review',
     'TC-10': 'dedup expiry — needs a short dedup_ttl via <options> + wait (stateful, slow)',
     'TC-11': 'feedback-loop — verified by absence: TC-01 produces exactly one 10050x alert, no re-invoke',

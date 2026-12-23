@@ -1,7 +1,11 @@
 """#35 — whisper_agent_rules.xml: well-formed, correct ids/levels, loop-guard separation."""
 
+import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import pytest
 
 WHISPER = Path(__file__).resolve().parent.parent / 'integrations' / 'whisper'
 
@@ -74,6 +78,59 @@ class TestAgentRules:
         assert 'whisper_agent_activity' in root.get('name')
         # must NOT be the enrichment group (that would be a feedback loop)
         assert 'whisper_enrichment' not in root.get('name')
+
+
+class TestLocation:
+    """Rule 100510 takes events from the poller's two sinks only."""
+
+    @staticmethod
+    def _matches(location):
+        _, rules = _rules('whisper_agent_rules.xml')
+        element = rules['100510'].find('location')
+        assert element.get('type') == 'pcre2'
+        return bool(re.search(element.text, location))
+
+    def test_default_spool(self):
+        """The rule, the poller and the installer must name the same file."""
+        spool = '/logs/whisper-agent-activity.json'
+        assert f"SPOOL_DEFAULT = f'{{pwd}}{spool}'" in (WHISPER / 'whisper-logs.py').read_text()
+        assert f'LOGS_SPOOL="$WAZUH_PATH{spool}"' in (WHISPER / 'install.sh').read_text()
+        assert self._matches(f'/var/ossec{spool}')
+
+    def test_socket_sink(self, wl, monkeypatch, tmp_path):
+        sent = []
+
+        class Socket:
+            def __init__(self, *args):
+                pass
+
+            def connect(self, address):
+                pass
+
+            def send(self, data):
+                sent.append(data.decode())
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(wl.w.socket, 'socket', Socket)
+        wl._emit({'sink': 'socket'}, None, [{'integration': 'whisper-logs'}], [None])
+        (frame,) = sent
+        _, location, body = frame.split(':', 2)
+        assert self._matches(location) and json.loads(body)['integration'] == 'whisper-logs'
+
+    @pytest.mark.parametrize(
+        'location',
+        [
+            '/var/log/app.json',
+            '/var/ossec/logs/whisper-agent-activity.json.1',
+            '/var/ossec/logs/whisper-agent-activityXjson',
+            '(web01) any->/var/ossec/logs/whisper-agent-activity.json',
+            '/var/log/app/x->custom-whisper',
+        ],
+    )
+    def test_no_other_file_matches(self, location):
+        assert not self._matches(location)
 
 
 class TestLoopGuardSeparation:

@@ -18,9 +18,13 @@
 -->
 <group name="whisper,whisper_enrichment,">
 
-  <!-- Base classifier: level 0 = decode + tag only, no alert of its own -->
+  <!-- Base classifier: level 0 = decode + tag only, no alert of its own.
+       The location is the one the connector sends its events from: `custom-whisper` for the manager,
+       `(name) ip->custom-whisper` for an agent. The integration field alone proves nothing, because
+       every JSON log can carry it. Keep both ends anchored: a file name can end in `custom-whisper`. -->
   <rule id="100500" level="0">
     <decoded_as>json</decoded_as>
+    <location type="pcre2">^(?:(?:\[\d+\] )?\([^)]+\) [^\s>]+->)?custom-whisper$</location>
     <field name="integration" type="pcre2">^custom-whisper$</field>
     <description>Whisper enrichment event</description>
   </rule>

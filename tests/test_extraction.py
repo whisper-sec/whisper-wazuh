@@ -36,6 +36,23 @@ class TestPublicIpGuard:
         assert wi.extract_iocs(make_alert(data={'srcip': '::ffff:10.0.0.5'})) == []
         assert any('skip reason=non-global' in line for line in log_lines())
 
+    @pytest.mark.parametrize(
+        'address',
+        [
+            '224.0.0.251',
+            '239.255.255.250',
+            '::10.0.0.5',
+            'ff02::fb',
+            'ff02::1:ff00:1234',
+            'fec0::1',
+            '64:ff9b::10.0.0.5',
+        ],
+    )
+    def test_multicast_and_site_local_skipped(self, wi, make_alert, log_lines, address):
+        """ipaddress calls them global. They have no verdict, and some name an internal host."""
+        assert wi.extract_iocs(make_alert(data={'dest_ip': address})) == []
+        assert any('skip reason=non-global' in line for line in log_lines())
+
     def test_ip_port_suffix_stripped(self, wi, make_alert):
         """O365-style ClientIP values arrive as ip:port."""
         alert = make_alert(data={'office365': {'ClientIP': '40.94.31.15:44916'}})
@@ -87,12 +104,49 @@ class TestDomainExtraction:
         assert wi.extract_iocs(make_alert(data={'dns': {'rrname': 'localhost'}})) == []
 
 
+class TestInternalNames:
+    """Names that say something about the network they come from and can have no answer."""
+
+    @pytest.mark.parametrize(
+        'name',
+        [
+            'printer.local',
+            'app.localhost',
+            'host.localdomain',
+            'db.internal',
+            'wiki.intranet',
+            'nas.private',
+            'printer.lan',
+            'router.home',
+            'dc01.corp',
+            '1.0.168.192.in-addr.arpa',
+            'nas.home.arpa',
+            'a.test',
+            'b.example',
+            'c.invalid',
+            'd.onion',
+            'DC01.Corp.Local.',
+        ],
+    )
+    def test_never_sent(self, wi, make_alert, log_lines, name):
+        assert wi.extract_iocs(make_alert(data={'dns': {'rrname': name}})) == []
+        assert f'whisper: skip reason=internal-domain ioc={name.lower().rstrip(".")}' in log_lines()
+        url = f'https://{name}/x'
+        assert wi.extract_iocs(make_alert(data={'url': url})) == [] and wi.clean_url(url) is None
+
+    @pytest.mark.parametrize('name', ['local.example.com', 'mylocal.com', 'corp.com', 'home.pl', 'a.testing'])
+    def test_only_the_end_of_the_name_counts(self, wi, make_alert, name):
+        assert wi.extract_iocs(make_alert(data={'dns': {'rrname': name}})) == [
+            (name, 'domain', 'data.dns.rrname')
+        ]
+
+
 class TestUrlHostExtraction:
     """data.url is an active url_host path — host component of ABSOLUTE URLs only."""
 
     def test_absolute_url_host_extracted_as_domain(self, wi, make_alert):
-        alert = make_alert(data={'url': 'https://evil.example/login.php'})
-        assert wi.extract_iocs(alert) == [('evil.example', 'domain', 'data.url')]
+        alert = make_alert(data={'url': 'https://evil.example.com/login.php'})
+        assert wi.extract_iocs(alert) == [('evil.example.com', 'domain', 'data.url')]
 
     def test_absolute_url_with_ip_host(self, wi, make_alert):
         alert = make_alert(data={'url': 'http://185.220.101.1:8080/x'})
@@ -135,6 +189,11 @@ class TestExtractionEdges:
             ('185.220.101.1', 'ipv4', 'data.srcip'),
             ('example.com', 'domain', 'data.dns.rrname'),
         ]
+
+    def test_the_source_address_comes_before_the_url(self, wi, make_alert):
+        """A client picks the URL it asks for. It must not use up max_iocs before its own address."""
+        alert = make_alert(data={'url': 'http://example.com/', 'srcip': '185.220.101.1'})
+        assert [t for _, t, _ in wi.extract_iocs(alert)] == ['ipv4', 'domain']
 
     def test_list_valued_field_extracts_each(self, wi, make_alert):
         """JSON decoders can aggregate repeated fields into arrays."""
@@ -216,27 +275,27 @@ class TestUrlLookup:
     @pytest.mark.parametrize(
         'raw, sent',
         [
-            ('https://evil.example/a/b.exe?token=s3cret#frag', 'https://evil.example/a/b.exe'),
-            ('HTTP://user:s3cret@Evil.example:8080/x', 'http://evil.example:8080/x'),
-            ('https://evil.example?token=s3cret', 'https://evil.example/'),
+            ('https://evil.example.com/a/b.exe?token=s3cret#frag', 'https://evil.example.com/a/b.exe'),
+            ('HTTP://user:s3cret@Evil.example.com:8080/x', 'http://evil.example.com:8080/x'),
+            ('https://evil.example.com?token=s3cret', 'https://evil.example.com/'),
             ('http://[2001:4860:4860::8888]:81/x', 'http://[2001:4860:4860::8888]:81/x'),
             ('http://185.220.101.1/x', 'http://185.220.101.1/x'),
-            ('https://evil.example/a;jsessionid=0A1B/b;v=1?x#y', 'https://evil.example/a/b'),
-            ('https://evil.example/a%3Bjsessionid=0A1B', 'https://evil.example/a'),
+            ('https://evil.example.com/a;jsessionid=0A1B/b;v=1?x#y', 'https://evil.example.com/a/b'),
+            ('https://evil.example.com/a%3Bjsessionid=0A1B', 'https://evil.example.com/a'),
             ('http://[2606:4700:4700::1111%25secret]/x', 'http://[2606:4700:4700::1111]/x'),
             ('http://10.0.0.5/x', None),
             ('http://intranet/x', None),
-            ('ftp://evil.example/x', None),
+            ('ftp://evil.example.com/x', None),
             ('/only/a/path?token=s3cret', None),
-            ('http://evil.example:99999/x', None),
-            ('https://evil.example/' + 'a' * 3000, None),
+            ('http://evil.example.com:99999/x', None),
+            ('https://evil.example.com/' + 'a' * 3000, None),
         ],
     )
     def test_cleaning(self, wi, raw, sent):
         assert wi.clean_url(raw) == sent
 
     def test_off_by_default(self, wi, make_alert):
-        alert = make_alert(data={'url': 'https://evil.example/login.php'})
+        alert = make_alert(data={'url': 'https://evil.example.com/login.php'})
         assert [t for _, t, _ in wi.extract_iocs(alert)] == ['domain']
 
     @pytest.mark.parametrize('options, types', [('{}', ['domain']), (URL_ON, ['domain', 'url'])])
@@ -250,7 +309,7 @@ class TestUrlLookup:
         monkeypatch.setattr(wi, 'enrich', fake_enrich)
         monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
         (tmp_path / 'options').write_text(options)
-        alert = write_alert(data={'url': 'https://evil.example/login.php?token=s3cret'})
+        alert = write_alert(data={'url': 'https://evil.example.com/login.php?token=s3cret'})
         assert wi.main(['s', alert, '', '', 'debug', str(tmp_path / 'options')]) == 0
         assert [t for t, _ in seen] == types
         assert not any('s3cret' in ioc for _, ioc in seen)
@@ -277,16 +336,35 @@ class TestOneLinePerRecord:
         assert log_lines() == ['whisper: a b [31m c']
 
 
+OWN_RULE = {'id': '100501', 'level': 12, 'groups': ['whisper', 'whisper_enrichment', 'whisper_known_bad']}
+
+
 class TestSelfAlertGuard:
     def test_self_alert_detected(self, wi, make_alert):
-        alert = make_alert(data={'integration': 'custom-whisper', 'whisper': {'ioc': 'x'}})
+        alert = make_alert(rule=OWN_RULE, data={'integration': 'custom-whisper', 'whisper': {'ioc': 'x'}})
         assert wi.is_self_alert(alert) is True
+
+    def test_every_shipped_rule_carries_the_group(self, wi):
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        rules = ET.parse(Path(wi.__file__).parent / 'whisper_rules.xml').getroot()
+        assert wi.ENRICHMENT_GROUP in rules.get('name').split(',')
+
+    def test_the_event_cannot_claim_to_be_ours(self, wi, make_alert):
+        """data.* comes from the log line, so whoever writes it could switch its own lookup off."""
+        alert = make_alert(data={'integration': 'custom-whisper', 'srcip': '185.220.101.1'})
+        assert wi.is_self_alert(alert) is False
+
+    @pytest.mark.parametrize('rule', [{}, {'groups': None}, {'groups': 'whisper_enrichment'}, 'x'])
+    def test_odd_rule_is_not_self(self, wi, make_alert, rule):
+        assert wi.is_self_alert(make_alert(rule=rule)) is False
 
     def test_normal_alert_not_self(self, wi, make_alert):
         assert wi.is_self_alert(make_alert(data={'srcip': '1.2.3.4'})) is False
 
     def test_main_exits_zero_on_self_alert(self, wi, write_alert, log_lines):
-        alert_file = write_alert(data={'integration': 'custom-whisper'})
+        alert_file = write_alert(rule=OWN_RULE, data={'integration': 'custom-whisper'})
         assert wi.main(['s', alert_file, '', '', 'debug']) == 0
         assert 'whisper: skip reason=self-alert' in log_lines()
 
