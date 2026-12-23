@@ -1,7 +1,7 @@
 # Wazuh App Copyright (C) Wazuh Inc. (License GPLv2)
 services:
   wazuh.manager:
-    image: wazuh/wazuh-manager:5.0.0-rc2
+    image: wazuh/wazuh-manager:5.0.0@sha256:ae653083a01e0cd7c442e21e903e1f55184a331ef9269ecbbafee8866ad4c171
     hostname: wazuh.manager
     container_name: single-node-wazuh.manager
     restart: always
@@ -22,10 +22,10 @@ services:
         soft: 655360
         hard: 655360
     ports:
-      - "1517:1517"
-      - "1514:1514"
-      - "1515:1515"
-      - "55000:55000"
+      - "127.0.0.1:1517:1517"
+      - "127.0.0.1:1514:1514"
+      - "127.0.0.1:1515:1515"
+      - "127.0.0.1:55000:55000"
     secrets:
       - source: manager_credentials
         target: wazuh-credentials
@@ -44,15 +44,13 @@ services:
       - ./config/root-ca/certs/root-ca.pem:/etc/wazuh-manager/ca/root-ca.pem
       - ./config/root-ca/certs/root-ca.pem:/etc/wazuh-manager/certs/root-ca.pem
       - ./config/root-ca/certs/root-ca.pem:/etc/wazuh-manager/certs/indexer-ca.pem
-      - ./config/wazuh_manager/certs/wazuh.manager.pem:/etc/wazuh-manager/certs/indexer-connector.pem
-      - ./config/wazuh_manager/certs/wazuh.manager-key.pem:/etc/wazuh-manager/certs/indexer-connector-key.pem
       - ./config/wazuh_manager/certs/wazuh.manager-remoted.pem:/etc/wazuh-manager/certs/remoted.pem
       - ./config/wazuh_manager/certs/wazuh.manager-remoted-key.pem:/etc/wazuh-manager/certs/remoted-key.pem
       - ./config/wazuh_manager/certs/wazuh.manager-apid.pem:/etc/wazuh-manager/certs/apid.pem
       - ./config/wazuh_manager/certs/wazuh.manager-apid-key.pem:/etc/wazuh-manager/certs/apid-key.pem
 
   wazuh.indexer:
-    image: wazuh/wazuh-indexer:5.0.0-rc2
+    image: wazuh/wazuh-indexer:5.0.0@sha256:1be5e14fe24ad87935f8f7fd1b8a801ccb3829dac61ad7d2299ca508fd34d61e
     hostname: wazuh.indexer
     container_name: single-node-wazuh.indexer
     restart: always
@@ -60,7 +58,7 @@ services:
       - source: indexer_credentials
         target: wazuh-credentials
     environment:
-      - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
+      - OPENSEARCH_JAVA_OPTS=-Xms${INDEXER_HEAP_SIZE:-1g} -Xmx${INDEXER_HEAP_SIZE:-1g}
       - bootstrap.memory_lock=true
       - network.host=0.0.0.0
       - node.name=wazuh.indexer
@@ -91,7 +89,7 @@ services:
       - ./config/wazuh_indexer/certs/admin-key.pem:/usr/share/wazuh-indexer/config/certs/admin-key.pem
 
   wazuh.dashboard:
-    image: wazuh/wazuh-dashboard:5.0.0-rc2
+    image: wazuh/wazuh-dashboard:5.0.0@sha256:8cada682eeda00c522f2926ee7e4a944db0a8e145c72d4021f251da09fea2db1
     hostname: wazuh.dashboard
     container_name: single-node-wazuh.dashboard
     restart: always
@@ -102,7 +100,7 @@ services:
       retries: 3
       start_period: 30s
     ports:
-      - 443:443
+      - "127.0.0.1:443:443"
     secrets:
       - source: dashboard_credentials
         target: wazuh-credentials

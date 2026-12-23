@@ -197,63 +197,79 @@ Two ways to set it on the dev stack:
   ```
 
 No restart is needed after changing the key — the script reads it fresh on the next alert.
-Without a valid key the connector reaches the API but gets `403` (anonymous); guards, dedup and
-alert rendering still work. The stock `dev-agent-demo` IOC (`203.0.113.45`) is TEST-NET and the
+Without a key, enrichment runs within the keyless limits (100 queries an hour, 500 a day). A wrong key
+gives `error class=auth` and no enrichment. The stock `dev-agent-demo` IOC (`203.0.113.45`) is TEST-NET and the
 connector **deliberately skips it** — use a public IOC to see enrichment.
 
 ## Wazuh 5.0 assessment stack
 
-[`wazuh-5-single-node/`](wazuh-5-single-node/) is a **separate**, pinned Wazuh **5.0.0-rc2** stack
+[`wazuh-5-single-node/`](wazuh-5-single-node/) is a **separate**, pinned Wazuh **5.0.0** stack
 (manager + indexer + dashboard). It exists only to assess whether the bundle works on Wazuh 5.0
 (see [`docs/wazuh-5.md`](../docs/wazuh-5.md)); the supported target stays 4.14.5 above.
 
 **Provenance.** Vendored from [`wazuh/wazuh-docker`](https://github.com/wazuh/wazuh-docker) at tag
-**`v5.0.0-rc2`** (GPLv2, headers kept): `single-node/docker-compose.yml`,
+**`v5.0.0`** (GPLv2, headers kept): `single-node/docker-compose.yml`,
 `tools/utils/deployment/certificates-conf.sh`, `tools/utils/deployment/credentials-conf.sh` and
 `build-docker-images/shared/password-policy.sh` (which `credentials-conf.sh` sources). The cert
-tool (`wazuh-certs-tool.sh`) is downloaded at run time from the pre-release location named in
-upstream's `single-node` deployment doc and is not vendored. `certs-config.yml` is the tracked
-node layout (upstream's step 4, at the same tag); `make dev5-certs` copies it to `config.yml`,
-which the tool rewrites and which is gitignored.
+tool (`wazuh-certs-tool.sh`) is downloaded at run time from the location named in upstream's
+`single-node` deployment doc and is not vendored. `certs-config.yml` is the tracked node layout
+(upstream's step 4, at the same tag); `make dev5-certs` copies it to `config.yml`, which the tool
+rewrites and which is gitignored.
 
-**Local modifications.** None to the vendored files. The helper scripts sit under `tools/` and
-`build-docker-images/` inside `wazuh-5-single-node/` so their upstream relative paths resolve.
-The 5.0 layout differs from 4.x (`config/root-ca/`, `config/wazuh_manager/`, Docker secrets from
-`config/credentials/*.env`, manager under `/var/wazuh-manager`), which is why the existing
-`dev-*` targets are not reused.
+**Local modifications.** Only in `docker-compose.yml`. Repeat them when you re-vendor:
+
+- Every published port is bound to `127.0.0.1` (1514, 1515, 1517, 55000 and 443), so the manager API
+  and the dashboard are not reachable from the local network.
+- The three images are pinned by digest (`tag@sha256:...`). `WAZUH5_IMAGE` in the `Makefile` carries
+  the same manager digest, and `docs/wazuh-5.md` records all of them.
+- The indexer heap defaults to 1 GB, not upstream's 2 GB, so the stack fits an 8 GB Docker VM. With
+  1 GB the indexer can answer HTTP 429 (`circuit_breaking_exception`) while it loads its first
+  content. Wait and retry, or start with `INDEXER_HEAP_SIZE=2g make dev5-up`.
+
+The helper scripts are unmodified. They sit under `tools/` and `build-docker-images/` inside
+`wazuh-5-single-node/` so their upstream relative paths resolve. The 5.0 layout differs from 4.x
+(`config/root-ca/`, `config/wazuh_manager/`, Docker secrets from `config/credentials/*.env`, manager
+under `/var/wazuh-manager`), which is why the existing `dev-*` targets are not reused.
 
 **Prerequisites.** `vm.max_map_count >= 262144` (see above; on Docker Desktop re-set it after each
-restart) and about 8 GB for Docker. No `sudo` on any platform: `make dev5-certs` verifies the
-tool's pinned SHA-256 (`WAZUH5_CERTS_TOOL_SHA256` in the `Makefile`) and then runs it only inside a
-throwaway `wazuh/wazuh-manager:5.0.0-rc2` container with `--network none`. A mismatch stops
-before anything runs. On Linux the container runs as root, so the generated files
-(`config/credentials/*.env`, `wazuh-ca/`) are root-owned: reading or deleting them needs root.
+restart) and about 3 GB of free memory in Docker (`docker stats`). No `sudo` on any platform:
+`make dev5-certs` verifies the tool's pinned SHA-256 (`WAZUH5_CERTS_TOOL_SHA256` in the `Makefile`)
+and then runs it only inside a throwaway container of the pinned manager image with
+`--network none`. A mismatch stops before anything runs. On Linux the container runs as root, so the
+generated files (`config/credentials/*.env`, `wazuh-ca/`) are root-owned: reading or deleting them
+needs root.
 
 **Run.** The two stacks share host ports (1514, 1515, 1517, 55000, 443): stop the 4.14.5 stack first.
 
 ```bash
 make dev-down                # stop the 4.14.5 stack (keeps its volumes)
 make dev5-certs              # download the cert tool, issue certs, generate credentials
-make dev5-up                 # start the 5.0 rc2 stack
-make dev5-whisper-install    # run the unchanged install.sh; see docs/wazuh-5.md for the result
+make dev5-up                 # start the 5.0 stack
+make dev5-whisper-install    # run install.sh, which refuses a 5.x manager; see docs/wazuh-5.md
 make dev5-reset              # stop and delete the 5.0 stack's volumes
 ```
 
 Generated and gitignored, never commit: `config/` (certs and `credentials/*.env`, plaintext
 passwords), `wazuh-ca/` (the root CA private key), `wazuh-certificates/`, `wazuh-certificates-tool.log`,
-`config.yml` and the downloaded `wazuh-certs-tool.sh`. `make dev5-certs` is a no-op while
-`config/root-ca/certs/root-ca.pem` or `wazuh-certificates/` exists; to regenerate, delete those
-paths first.
+`config.yml` and the downloaded `wazuh-certs-tool.sh`.
 
-The manager logs a warning that `remoted.pem` carries no name an agent could dial. That is
-expected on a stack with no agent. `certs-config.yml` lists `127.0.0.1` and `wazuh.manager`, and
-`wazuh.manager` is what the spike agent below dials over the compose network (enrolment worked
-with no certificate change on 2026-11-12). To enroll an agent from another host, add that host's
-address to the manager node in `certs-config.yml` and regenerate the certificates.
+`make dev5-certs` first checks, inside the container, what an earlier run left:
+
+- Nothing generated (no `config/`, `wazuh-ca/` or `wazuh-certificates/`): it generates.
+- Every file that `docker-compose.yml` reads from `./config/` is there: it prints "already present"
+  and exits 0. To regenerate, run `make dev5-reset` and delete those three directories first.
+- Anything in between, for example after a run that stopped at the credentials step: it names the
+  missing files and exits non-zero. Reset and delete as above, then run it again.
+
+`certs-config.yml` lists `127.0.0.1` and `wazuh.manager`, and `wazuh.manager` is what the spike agent
+below dials over the compose network. To enroll an agent from another host, two things have to
+change: publish port 1517 on an address that host can reach (the compose file binds it to
+`127.0.0.1`), and add that address to the manager node in `certs-config.yml`, then regenerate the
+certificates.
 
 ### Spike: a hook-free enrichment path (option (b), issue #67)
 
-An optional pair of overlays adds an enrolled 5.0.0-rc2 agent and a finding enricher to the 5.0
+An optional pair of overlays adds an enrolled 5.0.0 agent and a finding enricher to the 5.0
 stack. They exist to test whether Whisper enrichment can run on 5.0 without the `<integration>`
 hook (see [`docs/wazuh-5.md`](../docs/wazuh-5.md#option-b-spike)). Nothing here ships and the
 shipped bundle is unchanged.
@@ -267,11 +283,13 @@ make dev5-spike-query FINDING=<finding _id>
 make dev5-agent-down             # remove the agent container (dev5-down and dev5-reset stop everything)
 ```
 
-The finding appears about 2 minutes after the log line (the detector runs on a schedule) and the
-enrichment within one poll after that. The files:
+`IOC` must be an IP address and `FINDING` a finding `_id`; both are checked before they are used. The
+finding appears when the detector next runs (every 2 minutes) and the enrichment within one poll
+after that. The two runs on 5.0.0 took 52 seconds and 3 minutes 39 seconds from log line to stored
+enrichment. The files:
 
 - [`wazuh-5-single-node/docker-compose.agent.yml`](wazuh-5-single-node/docker-compose.agent.yml):
-  the `wazuh/wazuh-agent:5.0.0-rc2` pre-release image, pinned by digest. It mounts no config: the
+  the `wazuh/wazuh-agent:5.0.0` image, pinned by digest. It mounts no config: the
   stock agent config already tails `/var/ossec/logs/active-responses.log`, where the demo target
   appends.
 - [`wazuh-5-single-node/docker-compose.spike.yml`](wazuh-5-single-node/docker-compose.spike.yml):

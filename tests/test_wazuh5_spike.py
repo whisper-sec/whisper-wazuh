@@ -77,10 +77,10 @@ def test_should_build_same_doc_id_for_same_finding_and_ioc():
     assert len(fe.enrichment_doc_id('F1', PUBLIC_IP)) == 64
 
 
-def test_should_link_enrichment_to_finding_id_and_index():
+def test_should_link_enrichment_to_finding_id_and_index(wi):
     hit = _finding()
     doc = fe.build_enrichment_doc(
-        hit, PUBLIC_IP, 'ipv4', 'source.ip', {'verdict': 'suspicious'}, now='2026-11-12T22:00:00.000Z'
+        wi, hit, PUBLIC_IP, 'ipv4', 'source.ip', {'verdict': 'suspicious'}, now='2026-11-12T22:00:00.000Z'
     )
     assert doc['finding'] == {
         'id': 'F1',
@@ -159,6 +159,17 @@ def test_should_enrich_public_ip_finding_keyless_and_store_linked_doc(wi, whispe
     assert doc_id == fe.enrichment_doc_id('F1', PUBLIC_IP)
     assert doc['finding']['id'] == 'F1'
     assert doc['whisper']['source_ref']['finding_id'] == 'F1'
+
+
+@pytest.mark.parametrize(
+    'wazuh', [{'rule': None, 'agent': {'id': '001'}}, {'rule': {'id': 'R1'}, 'agent': None}, None]
+)
+def test_should_enrich_a_finding_whose_rule_or_agent_is_null(wi, whisper_calls, wazuh):
+    ix = FakeIndexer([_finding(source={'ip': PUBLIC_IP}, wazuh=wazuh)])
+    assert _poller(ix, wi).poll_once()['created'] == 1
+    finding = ix.created[0][1]['finding']
+    assert finding['rule'] == {'id': (wazuh or {}).get('rule') and 'R1'}
+    assert finding['agent'] == {'id': (wazuh or {}).get('agent') and '001'}
 
 
 def test_should_treat_409_on_create_as_already_enriched(wi, whisper_calls):
