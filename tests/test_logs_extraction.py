@@ -46,7 +46,7 @@ class TestProjection:
         body = p['whisper_agent']
         assert body['kind'] == 'dns' and body['decision'] == 'allow'
         assert body['ts_ms'] == 1784002495932 and body['ts'].startswith('2026-07-14T')
-        assert body['agent_id'] == 'a98874349306a52c8'
+        assert body['agent_id'] == 'a0123456789abcdef'
         assert body['dns']['qname'] == 'rdap.whisper.online'
         assert body['dns']['answer'] == '2a04:2a00::80'
         # no /128 or fqdn without identity enrichment; nulls stripped → no conn block
@@ -68,7 +68,7 @@ class TestProjection:
         assert conn['state'] == 'closed'
         assert conn['bytes_up'] == 1715 and conn['bytes_down'] == 4086
         assert conn['packets_up'] == 3 and conn['packets_down'] == 4
-        assert conn['duration_ms'] == 185 and conn['client_src'] == '145.224.65.0/24'
+        assert conn['duration_ms'] == 185 and conn['client_src'] == '192.0.2.0/24'
         assert 'dns' not in body  # dns block absent for conn
 
     def test_conn_open_zero_values_kept(self, wl, load_fixture):
@@ -81,12 +81,12 @@ class TestProjection:
     def test_alloc_projection_id_only(self, wl, load_fixture):
         recs = _records(wl, load_fixture('agent_logs_envelope.json'))
         alloc = next(r for r in recs if r['kind'] == 'alloc')
-        body = wl.project(
-            alloc, {'address': '2a04:2a01:f3c6:4261:9887:4349:306a:52c8', 'fqdn': 'x.botboss.app'}
-        )['whisper_agent']
-        assert body['kind'] == 'alloc' and body['agent_id'] == 'a98874349306a52c8'
-        assert body['address'] == '2a04:2a01:f3c6:4261:9887:4349:306a:52c8'
-        assert body['fqdn'] == 'x.botboss.app'
+        body = wl.project(alloc, {'address': '2001:db8::123:4567:89ab:cdef', 'fqdn': 'x.agents.example.com'})[
+            'whisper_agent'
+        ]
+        assert body['kind'] == 'alloc' and body['agent_id'] == 'a0123456789abcdef'
+        assert body['address'] == '2001:db8::123:4567:89ab:cdef'
+        assert body['fqdn'] == 'x.agents.example.com'
         assert 'dns' not in body and 'conn' not in body
 
     def test_project_rejects_bad_record(self, wl):
@@ -99,21 +99,21 @@ class TestIdentityEnrichment:
         ident_env = load_fixture('agent_identity_envelope.json')
         router.add("op:'identity'", ident_env['rows'])
         cache = {}
-        got = wl.resolve_identity(_cfg(wl), 'a98874349306a52c8', cache)
-        assert got['address'] == '2a04:2a01:f3c6:4261:9887:4349:306a:52c8'
-        assert got['fqdn'] == 'a98874349306a52c8.botboss.app'  # trailing dot stripped
+        got = wl.resolve_identity(_cfg(wl), 'a0123456789abcdef', cache)
+        assert got['address'] == '2001:db8::123:4567:89ab:cdef'
+        assert got['fqdn'] == 'a0123456789abcdef.agents.example.com'  # trailing dot stripped
         # cached: a second call makes no further execute_query call
         calls_before = len(router.calls)
-        again = wl.resolve_identity(_cfg(wl), 'a98874349306a52c8', cache)
+        again = wl.resolve_identity(_cfg(wl), 'a0123456789abcdef', cache)
         assert again == got and len(router.calls) == calls_before
 
     def test_identity_failure_degrades(self, wl, router):
         # no identity route → empty result rows → id-only, no exception
-        got = wl.resolve_identity(_cfg(wl), 'a98874349306a52c8', {})
+        got = wl.resolve_identity(_cfg(wl), 'a0123456789abcdef', {})
         assert got == {}
 
     def test_agent_filter_regex(self, wl):
-        assert wl._AGENT_RE.match('a98874349306a52c8')
-        assert wl._AGENT_RE.match('agent-a98874349306a52c8')
+        assert wl._AGENT_RE.match('a0123456789abcdef')
+        assert wl._AGENT_RE.match('agent-a0123456789abcdef')
         assert not wl._AGENT_RE.match("a98'; DROP")
         assert not wl._AGENT_RE.match('../etc/passwd')

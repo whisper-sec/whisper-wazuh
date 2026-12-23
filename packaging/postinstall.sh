@@ -11,5 +11,8 @@ Activate on THIS Wazuh manager (as root):
 
     whisper-wazuh-install --group sshd --api-key-file /path/to/your-whisper-key.txt
 
+After an upgrade of this package, run it again with the flags you used before: until then the
+manager keeps running the old version.
+
 Remove later with:  whisper-wazuh-uninstall
 MSG

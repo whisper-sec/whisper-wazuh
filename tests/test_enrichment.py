@@ -702,7 +702,7 @@ class TestVariants:
     def test_subdomain_reduces_to_registrable(self, wi):
         """www.evil-site.com must squat 'evil-site', never the 'www' subdomain label."""
         variants = [v for v, _, _ in wi.generate_domain_variants('www.evil-site.com')]
-        assert all(v.endswith('evil-site.com') or v.split('.')[0] != 'www' for v in variants)
+        assert not [v for v in variants if v.split('.')[0] == 'www']
         assert 'www.net' not in variants and 'www.io' not in variants
         # a homoglyph of the registrable label is present
         assert any(v.startswith('3vil-site') or v.startswith('ev1l-site') for v in variants)

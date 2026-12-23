@@ -47,11 +47,13 @@ class TestIocCap:
         monkeypatch.setattr(wi, 'enrich', _emitting_enrich(wi, enriched))
         monkeypatch.setattr(wi, 'send_event', lambda payload, agent: 100)
         monkeypatch.setattr(wi, 'record_dedup', lambda key, ttl=0: None)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         rc = wi.main(['s', alert_file, '', '', 'debug', _opts(tmp_path, max_iocs=1)])
         assert rc == 0
         assert enriched == ['185.220.101.1']  # only the first candidate
-        assert any('whisper: skip reason=max-iocs ioc=evil.example limit=1' in line for line in log_lines())
+        assert any(
+            'whisper: skip reason=max-iocs ioc=evil.example.com limit=1' in line for line in log_lines()
+        )
 
 
 class TestDeadline:
@@ -69,11 +71,11 @@ class TestDeadline:
         monkeypatch.setattr(wi, 'enrich', slow_enrich)
         monkeypatch.setattr(wi, 'send_event', lambda payload, agent: 100)
         monkeypatch.setattr(wi, 'record_dedup', lambda key, ttl=0: None)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         rc = wi.main(['s', alert_file, '', '', 'debug'])
         assert rc == 0  # one emit landed → success (TC-15)
         assert enriched == ['185.220.101.1']
-        assert any('whisper: skip reason=deadline ioc=evil.example' in line for line in log_lines())
+        assert any('whisper: skip reason=deadline ioc=evil.example.com' in line for line in log_lines())
 
     def test_budget_already_spent_skips_everything_and_exits_nonzero(
         self, wi, write_alert, log_lines, monkeypatch
@@ -83,10 +85,18 @@ class TestDeadline:
         monkeypatch.setattr(wi, 'enrich', lambda *a, **k: calls.append(a))
         ticks = iter([0.0] + [999.0] * 50)  # first read = the stamp; every later read = expired
         monkeypatch.setattr(wi.time, 'monotonic', lambda: next(ticks))
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         assert wi.main(['s', alert_file, '', '', 'debug']) == 1
         assert calls == []
         assert sum('skip reason=deadline' in line for line in log_lines()) == 2
+
+    def test_nothing_looked_up_says_so_with_debug_off(self, wi, write_alert, log_lines, monkeypatch):
+        """Exit status 1 without a line would leave nobody a reason to look for."""
+        ticks = iter([0.0] + [999.0] * 50)
+        monkeypatch.setattr(wi.time, 'monotonic', lambda: next(ticks))
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dstip': '8.8.8.8'})
+        assert wi.main(['s', alert_file, '', '', '']) == 1
+        assert log_lines() == ['whisper: error class=transport detail=no time left to look up 2 indicator(s)']
 
     def test_deadline_is_threaded_into_every_query(self, wi, monkeypatch):
         """The connector's execute_query wrapper hands the invocation deadline to the client."""
@@ -121,9 +131,9 @@ class TestIocCapCountsWork:
         monkeypatch.setattr(wi, 'send_event', lambda payload, agent: 100)
         monkeypatch.setattr(wi, 'record_dedup', lambda key, ttl=0: None)
         monkeypatch.setattr(wi, 'check_dedup', lambda key, ttl: key.startswith('ipv4|'))  # the IP is cached
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         assert wi.main(['s', alert_file, '', '', 'debug', _opts(tmp_path, max_iocs=1)]) == 0
-        assert enriched == ['evil.example']  # the free cache hit did not use up the single slot
+        assert enriched == ['evil.example.com']  # the free cache hit did not use up the single slot
         assert not any('skip reason=max-iocs' in ln for ln in log_lines())
 
 
@@ -156,7 +166,7 @@ class TestHardCeiling:
             wi._hard_ceiling_handler(14, None)  # SIGALRM firing inside a blocked read
 
         monkeypatch.setattr(wi, 'enrich', stalled_enrich)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         assert wi.main(['s', alert_file, '', '', 'debug']) == 1  # nothing emitted → non-zero (TC-13)
         assert sum('error class=transport detail=hard ceiling' in ln for ln in log_lines()) == 2
         assert armed[-1] == 0 and wi._INVOCATION_DEADLINE is None
@@ -170,7 +180,7 @@ class TestHardCeiling:
             wi._hard_ceiling_handler(14, None)
 
         monkeypatch.setattr(wi, 'check_dedup', stalled_dedup)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         assert wi.main(['s', alert_file, '', '', 'debug']) == 1
         assert calls == []  # stopped outright, no further IOC started
         assert sum('hard ceiling' in ln for ln in log_lines()) == 1

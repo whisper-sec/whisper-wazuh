@@ -4,7 +4,7 @@
 enriches nothing: the installer refuses to run, the XML rules are not loaded, and the manager's
 configuration schema rejects the `<integration>` hook that triggers the connector. **Stay on Wazuh
 4.x to use this bundle.** The 4.x line is still maintained (4.14.12 was published 2026-12-21) and the
-bundle is verified on **4.14.5**.
+bundle is verified on **4.14.12**, the recommended minimum.
 
 A prototype of a hook-free enrichment path (option (b), [below](#option-b-spike)) works on the same
 5.0.0 images: an enrolled agent produced a finding with a public IP, and a poller on the indexer API
@@ -319,5 +319,5 @@ Until then (c) stands: stay on 4.x.
 whether a 5.0 build is made, and in which shape.
 
 The decision of 2026-11-11 ([issue #65](https://github.com/whisper-sec/whisper-wazuh/issues/65)) stays
-in force until then: hold at Wazuh 4.x, with 4.14.5 as the verified version, and commit no 5.0 build
-before this re-run on GA. The re-run is now done.
+in force until then: hold at Wazuh 4.x, and commit no 5.0 build before this re-run on GA. The verified
+version was 4.14.5 then and is 4.14.12 from v1.4.0. The re-run is now done.

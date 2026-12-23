@@ -6,16 +6,17 @@ with relationship context from the Whisper infrastructure graph.
 
 ## Status
 
-**Released — [v1.3.0](https://github.com/whisper-sec/whisper-wazuh/releases/tag/v1.3.0).**
+**Released — [v1.4.0](https://github.com/whisper-sec/whisper-wazuh/releases/tag/v1.4.0).**
 Milestones 1 (MVP), 2 (Enrichment Expansion), and 3 (Release &
 Distribution) are complete: a working per-alert connector plus an on-demand investigation CLI,
-verified end-to-end on **Wazuh 4.14.5**, and shipped as a tarball, `.deb`/`.rpm` packages, and a
+verified end-to-end on **Wazuh 4.14.12**, and shipped as a tarball, `.deb`/`.rpm` packages, and a
 one-line installer (see [Install](#install) and the [changelog](CHANGELOG.md)). Since then, an
 opt-in **agent-activity log source** (the keyed tier — `install.sh --logs`) brings a tenant's own
 agent DNS/egress/identity activity into Wazuh. Listed on
 [whisper.security/open](https://www.whisper.security/open) as:
 "Installed from the GitHub releases. It is not in the Wazuh catalogue yet."
-The bundle supports Wazuh 4.x only. For 5.x, see [Wazuh 5.0 compatibility](docs/wazuh-5.md).
+The bundle supports Wazuh 4.x only, [4.14.12 or later recommended](#requirements). For 5.x, see
+[Wazuh 5.0 compatibility](docs/wazuh-5.md).
 See the [milestones](https://github.com/whisper-sec/whisper-wazuh/milestones) and
 [issues](https://github.com/whisper-sec/whisper-wazuh/issues) for what's next.
 
@@ -30,17 +31,29 @@ See the [milestones](https://github.com/whisper-sec/whisper-wazuh/milestones) an
 
 ## Install
 
-On your Wazuh manager (4.x, as root). Pick whichever fits — all three run the same `install.sh`.
+### Requirements
+
+- **Wazuh manager 4.x, 4.14.12 or later recommended.** Versions before 4.14.8 let an enrolled agent read
+  any file on the manager, including the Whisper key file (CVE-2026-74034).
+- Root on the manager, and TLS egress from it to `graph.whisper.online`.
+
+**Upgrading?** Read [Upgrading](docs/installation.md#upgrading) first. 1.4.0 refuses some setups that
+1.3.0 accepted, and 1.3.0 changed some field values and rules.
+
+### Three ways
+
+Pick whichever fits. All three run the same `install.sh` on the manager.
 
 **A — one-line bootstrap** (easiest):
 ```bash
 curl -sSL https://raw.githubusercontent.com/whisper-sec/whisper-wazuh/main/bootstrap.sh \
   | sudo sh -s -- --group sshd --api-key-file /path/to/your-whisper-key.txt
 ```
+It checks the bundle against the release's `SHA256SUMS` before it runs anything.
 
 **B — download the tarball** (inspect before running as root):
 ```bash
-curl -sSL https://github.com/whisper-sec/whisper-wazuh/releases/latest/download/whisper-wazuh.tar.gz | tar xz
+curl -sSL https://github.com/whisper-sec/whisper-wazuh/releases/latest/download/whisper-wazuh.tar.gz | tar xz --no-same-owner
 cd whisper-wazuh-*
 sudo sh install.sh --group sshd --api-key-file /path/to/your-whisper-key.txt
 ```
@@ -48,12 +61,15 @@ sudo sh install.sh --group sshd --api-key-file /path/to/your-whisper-key.txt
 **C — OS package** (`.deb`/`.rpm`, for `apt`/`yum` + config management):
 ```bash
 # grab the package for your distro from the Releases page, then:
-sudo dpkg -i whisper-wazuh_<ver>_all.deb        # Debian/Ubuntu  (RHEL: rpm -i …noarch.rpm)
+sudo dpkg -i whisper-wazuh_<ver>_all.deb        # Debian/Ubuntu  (RHEL: rpm -U …noarch.rpm)
 sudo whisper-wazuh-install --group sshd --api-key-file /path/to/your-whisper-key.txt
 ```
 The package stages the files to `/usr/share/whisper-wazuh` and adds a `whisper-wazuh-install`
 command; it does **not** auto-activate (activation patches `ossec.conf` and restarts the manager,
 so it's an explicit admin step).
+
+For B and C, you can [check what you downloaded](docs/installation.md#check-what-you-downloaded)
+before you run it.
 
 All three push the indexer template, drop the files, patch `ossec.conf` (with rollback), restart,
 and verify. Enrichment starts on the next alert in a trigger group that carries a public IP or
@@ -62,25 +78,20 @@ domain. File hashes, CVE ids and JA3 fingerprints are looked up too once you add
 [what each one costs](docs/installation.md#adding-file-hashes-cves-and-ja3) first, and
 [what is sent to Whisper](docs/installation.md#what-is-sent-to-whisper).
 
-**Prerequisites:** a Wazuh manager 4.x (root) and TLS egress to `graph.whisper.online`.
-
 **API key:** enrichment starts **without a key**, limited to 100 queries an hour and 500 a day. That is
 about 16 to 20 domains or 25 to 33 IPs an hour. **For steady use, add a key:** a free one allows 2,000
-an hour and 20,000 a day. The on-demand CLI and the `--logs` log source always need one. Create a
-**dedicated key** for this integration on the [API keys page](https://console.whisper.security/api-keys),
-keep it in the key file, and compare plans at
-[whisper.security/pricing](https://www.whisper.security/pricing). To try enrichment without a key, leave
-out `--api-key-file`. (Containerized manager? Skip `--api-key-file` and inject `WHISPER_API_KEY` as a
-container-env secret instead.) When the limit is used up, `integrations.log` says so; see
-[limits without a key](docs/installation.md#limits-without-a-key).
+an hour and 20,000 a day. Without a key, a burst of new addresses in your logs is enough to use up the
+hour. The on-demand CLI and the `--logs` log source always need a key. Create a **dedicated key** for
+this integration on the [API keys page](https://console.whisper.security/api-keys), keep it in the key
+file, and compare plans at [whisper.security/pricing](https://www.whisper.security/pricing). To try
+enrichment without a key, leave out `--api-key-file`. (Containerized manager? Skip `--api-key-file` and
+inject `WHISPER_API_KEY` as a container-env secret instead.) When the limit is used up,
+`integrations.log` says so; see [limits without a key](docs/installation.md#limits-without-a-key).
 
 **Verify:** search `data.whisper.ioc:<the IP>` in the dashboard. A new enrichment alert appears next to the original.
-If it does not, [turn on the connector's log](docs/installation.md#verify-it-works); it is silent by
-default. See [Architecture](docs/architecture.md) for how it all fits together, and
+If it does not, [turn on the connector's log](docs/installation.md#verify-it-works); by default it only
+records failed lookups. See [Architecture](docs/architecture.md) for how it all fits together, and
 [`uninstall.sh`](integrations/whisper/uninstall.sh) to remove it cleanly.
-
-**Upgrading from 1.2.x:** some field values and rules change in 1.3.0. Check saved searches and
-dashboards against [Upgrading](docs/installation.md#upgrading).
 
 ## Branching
 

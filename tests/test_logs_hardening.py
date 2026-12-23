@@ -3,8 +3,13 @@
 Covers the fixes for the review findings: crash-safety against malformed control-plane
 responses (a bad batch must never wedge the poller), the limit-hit telemetry-gap alert,
 config resolution, main() exit codes, dedup composite-key distinctness, and identity
-auth propagation.
+auth propagation. Also what the poller may do as root (nothing) and how large its files get.
 """
+
+import json
+import os
+import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -214,7 +219,7 @@ class TestDedupCompositeKey:
 
 class TestIdentityAuthPropagation:
     def test_identity_401_aborts_the_poll(self, wl, router, tmp_path):
-        router.add("op:'logs'", _ok([[100, 'dns', 'allow', 'a.com', 'a98874349306a52c8']]))
+        router.add("op:'logs'", _ok([[100, 'dns', 'allow', 'a.com', 'a0123456789abcdef']]))
         router.add("op:'identity'", _err(401, op='identity'))
         with pytest.raises(wl.w.WhisperAuthError):
             wl.poll(_cfg(tmp_path))
@@ -227,8 +232,8 @@ class TestArgSafety:
             wl._args_literal({'agent': "x'; MATCH (n) DETACH DELETE n //"})
 
     def test_safe_args_render(self, wl):
-        out = wl._args_literal({'agent': 'a98874349306a52c8', 'limit': 10, 'from': 5})
-        assert "agent:'a98874349306a52c8'" in out and 'limit:10' in out and 'from:5' in out
+        out = wl._args_literal({'agent': 'a0123456789abcdef', 'limit': 10, 'from': 5})
+        assert "agent:'a0123456789abcdef'" in out and 'limit:10' in out and 'from:5' in out
 
 
 # --- socket sink: per-event dedup so a mid-batch failure re-delivers only the suffix -------
@@ -265,6 +270,144 @@ class TestSocketSink:
         good = []
         monkeypatch.setattr(wl.w, 'send_event', lambda payload, loc: good.append(payload))
         assert wl.poll(cfg) == 1 and len(good) == 1  # only the suffix (row 1 was deduped)
+
+
+# --- started as root by the command wodle --------------------------------------------------
+class TestPrivilegeDrop:
+    """No file may be opened before the change of user, and none at all when it fails."""
+
+    @pytest.fixture()
+    def as_root(self, wl, monkeypatch):
+        """Pretend to be root and record, in order, the change of user and every log line."""
+        events = []
+        monkeypatch.setattr(wl.os, 'geteuid', lambda: 0)
+        monkeypatch.setattr(wl.os, 'setgroups', lambda groups: events.append(('setgroups', groups)))
+        monkeypatch.setattr(wl.os, 'setgid', lambda gid: events.append(('setgid', gid)))
+        monkeypatch.setattr(wl.os, 'setuid', lambda uid: events.append(('setuid', uid)))
+        monkeypatch.setattr(wl.os, 'chown', lambda path, uid, gid: events.append(('chown', path, uid, gid)))
+        users = {'wazuh': SimpleNamespace(pw_uid=990, pw_gid=991)}
+        monkeypatch.setattr(wl, 'getpwnam', lambda name: users[name])
+        monkeypatch.setattr(wl, 'log', lambda msg: events.append('log'))
+        return events
+
+    @staticmethod
+    def _owned_by(wl, monkeypatch, uid, gid):
+        os.mkdir(wl.STATE_DIR)
+        real = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            if path == wl.STATE_DIR:
+                return SimpleNamespace(st_uid=uid, st_gid=gid)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(wl.os, 'stat', fake_stat)
+
+    def test_continues_as_the_owner_of_the_state_directory(self, wl, as_root, monkeypatch):
+        self._owned_by(wl, monkeypatch, 123, 456)
+        assert wl.main(['whisper-logs']) == 2  # no key, which it logs
+        assert as_root == [('setgroups', []), ('setgid', 456), ('setuid', 123), 'log']
+
+    @pytest.mark.parametrize('uid, gid', [(0, 0), (0, 991), (123, 0)])
+    def test_wazuh_user_when_the_directory_belongs_to_root(self, wl, as_root, monkeypatch, uid, gid):
+        self._owned_by(wl, monkeypatch, uid, gid)
+        wl.main(['whisper-logs'])
+        assert as_root[0] == ('chown', wl.STATE_DIR, 990, 991)
+        assert as_root[1:] == [('setgroups', []), ('setgid', 991), ('setuid', 990), 'log']
+
+    def test_a_missing_directory_is_made_for_the_wazuh_user(self, wl, as_root):
+        """Afterwards nobody could make it, and a poll without a cursor repeats every row."""
+        wl.main(['whisper-logs'])
+        assert as_root[0] == ('chown', wl.STATE_DIR, 990, 991)
+        assert stat.S_IMODE(os.stat(wl.STATE_DIR).st_mode) == 0o770
+
+    @pytest.mark.parametrize('step', ['setgroups', 'setgid', 'setuid', 'getpwnam'])
+    def test_failure_touches_no_file(self, wl, as_root, router, monkeypatch, capsys, step):
+        monkeypatch.setenv('WHISPER_API_KEY', 'k')
+        self._owned_by(wl, monkeypatch, 0, 0)
+        before = sorted(str(p) for p in wl._tmp_path.rglob('*'))
+
+        def refuse(*args):
+            raise KeyError('no such user') if step == 'getpwnam' else PermissionError(1, 'not permitted')
+
+        monkeypatch.setattr(wl if step == 'getpwnam' else wl.os, step, refuse)
+        assert wl.main(['whisper-logs']) not in (0, 2, 8)
+        assert 'cannot continue as the wazuh user' in capsys.readouterr().err
+        assert 'log' not in as_root and router.calls == []
+        assert sorted(str(p) for p in wl._tmp_path.rglob('*')) == before
+
+    def test_any_other_user_changes_nothing(self, wl, as_root, monkeypatch):
+        monkeypatch.setattr(wl.os, 'geteuid', lambda: 1000)
+        wl.main(['whisper-logs'])
+        assert as_root == ['log']
+
+
+# --- the files the poller writes stay bounded ----------------------------------------------
+class TestRotation:
+    ROWS = [[100, 'dns', 'allow', 'a.com', None], [101, 'dns', 'allow', 'b.com', None]]
+
+    @staticmethod
+    def _kinds(path):
+        return [json.loads(line)['whisper_agent']['kind'] for line in path.read_text().splitlines()]
+
+    def test_limits(self, wl):
+        assert wl.SPOOL_MAX_BYTES == 100 * 1024 * 1024 and wl.LOG_MAX_BYTES == 10 * 1024 * 1024
+
+    def test_every_row_of_the_poll_is_in_the_new_spool(self, wl, router, tmp_path, monkeypatch):
+        """logcollector reads the new file from its start, but can miss rows moved away right after
+        they were written. This poll writes twice: its rows, then the gap event."""
+        spool, old = tmp_path / 'spool.json', tmp_path / 'spool.json.1'
+        monkeypatch.setattr(wl, 'SPOOL_MAX_BYTES', 10)
+        spool.write_text('0123456789')
+        old.write_text('older')
+        router.add("op:'logs'", _ok(self.ROWS))
+        assert wl.poll(_cfg(tmp_path, limit=2)) == 2
+        assert self._kinds(spool) == ['dns', 'dns', 'gap']
+        assert old.read_text() == '0123456789'  # one old copy, never two
+        assert stat.S_IMODE(spool.stat().st_mode) == 0o660
+
+    def test_not_before_the_limit(self, wl, router, tmp_path, monkeypatch):
+        spool = tmp_path / 'spool.json'
+        monkeypatch.setattr(wl, 'SPOOL_MAX_BYTES', 10)
+        spool.write_text('012345678')
+        router.add("op:'logs'", _ok(self.ROWS))
+        wl.poll(_cfg(tmp_path))
+        assert spool.read_text().startswith('012345678{') and not (tmp_path / 'spool.json.1').exists()
+
+    def test_links_are_not_followed(self, wl, tmp_path):
+        target = tmp_path / 'target'
+        target.write_text('x' * 100)
+        link, spool = tmp_path / 'link', tmp_path / 'spool'
+        link.symlink_to(target)
+        wl.rotate(str(link), 10)
+        assert link.is_symlink() and not (tmp_path / 'link.1').exists()
+        spool.write_text('y' * 100)
+        (tmp_path / 'spool.1').symlink_to(target)
+        wl.rotate(str(spool), 10)
+        assert (tmp_path / 'spool.1').read_text() == 'y' * 100
+        assert target.read_text() == 'x' * 100
+
+    def test_a_failed_rotation_loses_nothing(self, wl, router, tmp_path, monkeypatch):
+        spool = tmp_path / 'spool.json'
+        (tmp_path / 'spool.json.1').mkdir()
+        monkeypatch.setattr(wl, 'SPOOL_MAX_BYTES', 10)
+        spool.write_text('{"whisper_agent":{"kind":"old"}}\n')
+        router.add("op:'logs'", _ok(self.ROWS))
+        assert wl.poll(_cfg(tmp_path)) == 2
+        assert self._kinds(spool) == ['old', 'dns', 'dns']
+        assert 'could not rotate' in wl._test_log_file.read_text()
+
+    def test_log_file(self, wl, monkeypatch):
+        wl.log('first')
+        monkeypatch.setattr(wl, 'LOG_MAX_BYTES', 10)
+        wl.log('second')
+        assert wl._test_log_file.read_text().endswith('whisper-logs: second\n')
+        old = wl._test_log_file.with_name('whisper-logs.log.1').read_text()
+        assert old.endswith('whisper-logs: first\n')
+
+    def test_a_log_line_is_one_bounded_line(self, wl):
+        wl.log('error=\n2026-12-23 whisper-logs: poll complete\x1b[2J' + 'x' * 10_000)
+        (line,) = wl._test_log_file.read_text().splitlines()
+        assert '\x1b' not in line and len(line) < 2100
 
 
 class TestMainCatchAll:

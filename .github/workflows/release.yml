@@ -2,24 +2,37 @@ name: Release
 
 # On a version tag (v1.0.0, v1.1.0, …): package the self-contained install bundle
 # (integrations/whisper/ + the docs a deployer needs) and attach it to a GitHub Release.
-# The bundle has no repo/pip dependency — extract it on a manager and run install.sh.
+# The bundle has no repo/pip dependency: extract it on a manager and run install.sh.
+#
+# Three jobs, because customers run these files as root:
+#   bundle    builds the tarball without any third-party tool and states its SHA-256
+#   packages  runs Go and nfpm, with a read-only token, and builds only the .deb and .rpm
+#   publish   holds the write token, runs no build tool, and takes the tarball only when it has
+#             the SHA-256 that `bundle` stated
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write # create the Release and upload the asset
+  contents: read
 
 jobs:
-  release:
+  bundle:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.tarball.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the branch check below needs main and its history
+          persist-credentials: false
 
       # The version travels in both user agents, so a tag that disagrees would ship a bundle whose
       # requests name another release. Read as text: importing the module leaves __pycache__ in the
       # directory that is packaged below.
       - name: Check that the tag matches CONNECTOR_VERSION
+        id: version
         run: |
           set -eu
           version="$(sed -n "s/^CONNECTOR_VERSION = '\(.*\)'$/\1/p" integrations/whisper/whisper_client.py)"
@@ -27,47 +40,129 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match CONNECTOR_VERSION '$version' in whisper_client.py"
             exit 1
           fi
+          # The package file names are built from it, and nfpm writes a suffix such as -rc1 differently.
+          case "$version" in
+            ''|*[!0-9.]*) echo "::error::CONNECTOR_VERSION '$version' is not of the form X.Y.Z"; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Derive version
-        id: ver
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Build the install bundle (tarball)
+      - name: Check that the tagged commit is on main
         run: |
           set -eu
-          name="whisper-wazuh-${{ steps.ver.outputs.version }}"
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::the commit of $GITHUB_REF_NAME is not on main; releases are tagged on main"
+            exit 1
+          fi
+
+      - name: Build the install bundle (tarball)
+        id: tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          name="whisper-wazuh-$VERSION"
           # the bundle IS integrations/whisper/, plus the docs a deployer reads next to it
           cp -r integrations/whisper "$name"
           cp CHANGELOG.md README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          # a stable-named copy so `releases/latest/download/whisper-wazuh.tar.gz` resolves
-          cp "$name.tar.gz" whisper-wazuh.tar.gz
-          echo "--- bundle contents ---"; tar tzf "$name.tar.gz"
+          # Owned by root in the archive: tar run as root restores the recorded owner, and the
+          # runner's uid can belong to an ordinary user on the customer's manager.
+          tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name"
+          echo "--- bundle contents ---"; tar --numeric-owner -tvzf "$name.tar.gz"
+          if tar --numeric-owner -tvzf "$name.tar.gz" | awk '$2 != "0/0"' | grep .; then
+            echo "::error::the entries above are not owned by 0/0"
+            exit 1
+          fi
+          echo "sha256=$(sha256sum "$name.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: whisper-wazuh-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+
+  packages:
+    needs: bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 'stable' on purpose: it follows Go's security releases, and nothing built by Go is shipped.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 'stable'
+          cache: false # no files from another run in a release
 
+      # After a new nfpm version, install both packages for real: 2.48 replaced its RPM writer.
       - name: Build .deb and .rpm (nfpm)
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.bundle.outputs.version }}
         run: |
           set -eu
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
           nfpm="$(go env GOPATH)/bin/nfpm"
           "$nfpm" package -f packaging/nfpm.yaml -p deb -t .
           "$nfpm" package -f packaging/nfpm.yaml -p rpm -t .
           ls -la ./*.deb ./*.rpm
 
-      - name: Checksums
-        run: sha256sum whisper-wazuh-*.tar.gz whisper-wazuh.tar.gz ./*.deb ./*.rpm > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            whisper-wazuh_${{ needs.bundle.outputs.version }}_all.deb
+            whisper-wazuh-${{ needs.bundle.outputs.version }}-1.noarch.rpm
+          if-no-files-found: error
+
+  publish:
+    needs: [bundle, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the Release and upload the assets
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: bundle
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+
+      # bootstrap.sh reads these file names and the format of SHA256SUMS.
+      - name: Check the tarball and write SHA256SUMS
+        env:
+          VERSION: ${{ needs.bundle.outputs.version }}
+          BUNDLE_SHA256: ${{ needs.bundle.outputs.sha256 }}
+        run: |
+          set -eu
+          name="whisper-wazuh-$VERSION"
+          echo "$BUNDLE_SHA256  bundle/$name.tar.gz" | sha256sum -c -
+          mkdir dist
+          cp "bundle/$name.tar.gz" dist/
+          # a stable-named copy so `releases/latest/download/whisper-wazuh.tar.gz` resolves
+          cp "bundle/$name.tar.gz" dist/whisper-wazuh.tar.gz
+          # by exact name, so nothing else from the packages job is published
+          cp "packages/whisper-wazuh_${VERSION}_all.deb" "packages/$name-1.noarch.rpm" dist/
+          cd dist
+          sha256sum "$name.tar.gz" whisper-wazuh.tar.gz ./*.deb ./*.rpm > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "whisper-wazuh-${{ steps.ver.outputs.version }}.tar.gz" \
-            whisper-wazuh.tar.gz ./*.deb ./*.rpm SHA256SUMS \
+          set -eu
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --generate-notes

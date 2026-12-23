@@ -73,12 +73,51 @@ class TestOptionsResolution:
         assert wi.resolve_dedup_ttl({'dedup_ttl': True}, {}) == wi.DEFAULT_DEDUP_TTL
         assert wi.resolve_dedup_ttl({'dedup_ttl': False}, {}) == wi.DEFAULT_DEDUP_TTL
 
-    def test_missing_or_invalid_options_file(self, wi, tmp_path):
+    def test_missing_or_empty_options_file(self, wi, tmp_path):
         assert wi.load_options('') == {}
         assert wi.load_options(str(tmp_path / 'nope.json')) == {}
-        bad = tmp_path / 'bad.json'
-        bad.write_text('[1,2,3]')
-        assert wi.load_options(str(bad)) == {}
+        empty = tmp_path / 'empty.json'
+        empty.write_text('\n')
+        assert wi.load_options(str(empty)) == {}
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            '[1,2,3]',
+            '{"exclude_domains": [example.com]}',
+            '{"exclude_domains": {"example.com": true}}',
+            '{"exclude_domains": ["example.com", 7]}',
+            '{"exclude_domains": null}',
+            '{"exclude_domains": ["https://example.com/"]}',
+            '{"exclude_domains": ["example.com:443"]}',
+            '{"exclude_domains": ["example.com/"]}',
+            '{"exclude_domains": ["example.com, example.net"]}',
+            '{"exclude_domains": ["192.0.2.1"]}',
+            '[' * 100_000,
+        ],
+        ids=[
+            'not an object',
+            'not JSON',
+            'an object of names',
+            'a number',
+            'null',
+            'a URL',
+            'a port',
+            'a path',
+            'two in one',
+            'an IP',
+            'too deep',
+        ],
+    )
+    def test_unusable_options_send_nothing(self, wi, tmp_path, make_alert, monkeypatch, log_lines, text):
+        """They may name domains that must stay inside, so guessing "none" would send those."""
+        opts, alert = tmp_path / 'opts.json', tmp_path / 'alert.json'
+        opts.write_text(text)
+        alert.write_text(json.dumps(make_alert(data={'dns': {'rrname': 'dc01.example.com'}})))
+        monkeypatch.setattr(wi, 'enrich', lambda *a, **k: pytest.fail('looked up'))
+        assert wi.main(['custom-whisper', str(alert), '', '', '', str(opts)]) == wi.ERR_INVALID_JSON
+        lines = [line for line in log_lines() if 'Invalid options' in line]
+        assert len(lines) == 1 and 'example.com' not in lines[0]
 
 
 class TestExtraEnrichments:
@@ -118,6 +157,78 @@ class TestExtraEnrichments:
             assert wi.resolve_extra_enrichments({'extra_enrichments': bad}, env) == frozenset(), bad
         # absent key still falls through to env
         assert wi.resolve_extra_enrichments({}, env) == {'tls_fingerprint'}
+
+
+class TestExcludeDomains:
+    """The admin's own domains, resolved like extra_enrichments and never sent."""
+
+    def test_options_then_env_then_none(self, wi):
+        env = {'WHISPER_EXCLUDE_DOMAINS': 'env.example.com, other.example.com'}
+        assert wi.resolve_exclude_domains({}, {}) == frozenset()
+        assert wi.resolve_exclude_domains({}, env) == {'env.example.com', 'other.example.com'}
+        for listed in (['a.example.com', 'b.example.com'], 'a.example.com, b.example.com'):
+            got = wi.resolve_exclude_domains({'exclude_domains': listed}, env)
+            assert got == {'a.example.com', 'b.example.com'}
+        assert wi.resolve_exclude_domains({'exclude_domains': []}, env) == frozenset()
+
+    @pytest.mark.parametrize(
+        'written, meant',
+        [
+            ('Corp.Example.COM', 'corp.example.com'),
+            ('.corp.example.com', 'corp.example.com'),
+            ('*.corp.example.com', 'corp.example.com'),
+            ('corp.example.com.', 'corp.example.com'),
+            ('münchen.example.com', 'xn--mnchen-3ya.example.com'),
+            ('STRAßE.example.com', 'xn--strae-oqa.example.com'),
+            ('mu\u0308nchen.example.com', 'xn--mnchen-3ya.example.com'),
+        ],
+    )
+    def test_spellings(self, wi, written, meant):
+        assert wi.resolve_exclude_domains({'exclude_domains': [written]}, {}) == {meant}
+
+    def test_a_zone_of_one_label(self, wi):
+        assert wi.resolve_exclude_domains({'exclude_domains': 'corpnet'}, {}) == {'corpnet'}
+
+    def test_the_environment_is_checked_too(self, wi):
+        with pytest.raises(wi.OptionsError, match='WHISPER_EXCLUDE_DOMAINS'):
+            wi.resolve_exclude_domains({}, {'WHISPER_EXCLUDE_DOMAINS': 'https://example.com'})
+
+    def test_an_empty_entry_excludes_nothing(self, wi):
+        assert wi.resolve_exclude_domains({'exclude_domains': ['', '.', '*.', ' ']}, {}) == frozenset()
+
+    def test_listed_names_are_never_looked_up(self, wi, write_alert, tmp_path, log_lines, monkeypatch):
+        """In a domain field, as the host of a URL, and as a full URL."""
+        seen = []
+
+        def fake_enrich(ioc, *a, **k):
+            seen.append(ioc)
+            return {'integration': wi.INTEGRATION_NAME, 'whisper': {}}
+
+        monkeypatch.setattr(wi, 'enrich', fake_enrich)
+        monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
+        options = tmp_path / 'options'
+        options.write_text(
+            json.dumps({'exclude_domains': 'corp.example.com', 'extra_enrichments': ['url_lookup']})
+        )
+        data = {
+            'srcip': '185.220.101.1',
+            'http': {'hostname': 'corp.example.com'},
+            'dns': {'rrname': ['dc01.Corp.example.com.', 'notcorp.example.com']},
+            'url': ['https://wiki.corp.example.com/page', 'https://evil.example.com/a'],
+        }
+        assert wi.main(['s', write_alert(data=data), '', '', 'debug', str(options)]) == 0
+        assert seen == [
+            '185.220.101.1',
+            'notcorp.example.com',
+            'evil.example.com',
+            'https://evil.example.com/a',
+        ]
+        assert 'whisper: skip reason=excluded-domain ioc=dc01.corp.example.com' in log_lines()
+
+    def test_environment_reaches_main(self, wi, write_alert, monkeypatch):
+        monkeypatch.setenv('WHISPER_EXCLUDE_DOMAINS', 'example.com')
+        monkeypatch.setattr(wi, 'enrich', lambda *a, **k: pytest.fail('looked up'))
+        assert wi.main(['s', write_alert(data={'dns': {'rrname': 'dc.example.com'}}), '', '', '']) == 0
 
 
 class TestApiKeyResolution:
@@ -162,7 +273,7 @@ class TestMainErrorSemantics:
             raise wi.WhisperAuthError('401 from api')
 
         monkeypatch.setattr(wi, 'enrich', fake_enrich)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         rc = wi.main(['s', alert_file, '', '', 'debug'])
         assert rc == wi.ERR_AUTH
         assert calls == ['185.220.101.1']  # second candidate never attempted
@@ -175,7 +286,7 @@ class TestMainErrorSemantics:
             raise wi.WhisperTransportError('connection refused')
 
         monkeypatch.setattr(wi, 'enrich', fake_enrich)
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         rc = wi.main(['s', alert_file, '', '', 'debug'])
         assert rc == 1
         assert sum('whisper: error class=transport' in line for line in log_lines()) == 2
@@ -192,12 +303,12 @@ class TestMainErrorSemantics:
         monkeypatch.setattr(wi, 'enrich', fake_enrich)
         monkeypatch.setattr(wi, 'send_event', lambda payload, agent: 512)
         monkeypatch.setattr(wi, 'record_dedup', lambda key, ttl=0: recorded.append(key))
-        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example'}})
+        alert_file = write_alert(data={'srcip': '185.220.101.1', 'dns': {'rrname': 'evil.example.com'}})
         rc = wi.main(['s', alert_file, '', '', 'debug'])
         assert rc == 0
-        assert recorded == ['domain|evil.example|001']  # recorded only after successful emit
+        assert recorded == ['domain|evil.example.com|001']  # recorded only after successful emit
         assert any(
-            'whisper: emit dedup_key=domain|evil.example|001 payload_bytes=512' in line
+            'whisper: emit dedup_key=domain|evil.example.com|001 payload_bytes=512' in line
             for line in log_lines()
         )
 
@@ -247,6 +358,120 @@ class TestRateLimit:
         with pytest.raises(wi.WhisperRateLimitError):
             wi.execute_query('u', 'k', 'RETURN 1')
         assert log_lines() == [] and capsys.readouterr().out == ''
+
+
+def _errors(log_lines):
+    return [line for line in log_lines() if line.startswith('whisper: error ')]
+
+
+class TestFailuresAreLogged:
+    """One line per failed lookup, with debug off: an exit status alone does not say what to fix."""
+
+    ALERT = {'srcip': '185.220.101.1', 'dstip': '8.8.8.8'}
+
+    @pytest.mark.parametrize('mode', ['', 'debug'])
+    @pytest.mark.parametrize(
+        'error, expected',
+        [
+            ('WhisperTransportError', ['transport', 'transport']),
+            ('WhisperDeadlineError', ['transport', 'transport']),
+            ('WhisperQueryError', ['query', 'query']),
+            ('WhisperSocketError', ['socket', 'socket']),
+            ('WhisperAuthError', ['auth']),  # ends the run
+        ],
+    )
+    def test_one_line_each(self, wi, write_alert, log_lines, monkeypatch, mode, error, expected):
+        def fail(*a, **k):
+            raise getattr(wi, error)('the reason')
+
+        monkeypatch.setattr(wi, 'enrich', fail)
+        assert wi.main(['s', write_alert(data=self.ALERT), '', '', mode]) != 0
+        assert _errors(log_lines) == [f'whisper: error class={c} detail=the reason' for c in expected]
+
+    def test_everything_else_stays_debug_only(self, wi, write_alert, log_lines, monkeypatch):
+        monkeypatch.setattr(wi, 'enrich', lambda *a, **k: {'integration': 'custom-whisper', 'whisper': {}})
+        monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
+        data = {**self.ALERT, 'dest_ip': '10.0.0.5', 'dns': {'rrname': 'dc01.corp.local'}}
+        assert wi.main(['s', write_alert(data=data), '', '', '']) == 0
+        assert log_lines() == []
+
+    @pytest.mark.parametrize(
+        'answer',
+        [
+            [1],
+            {'rows': [{'available': True, 'sources': 'text'}]},
+            {'rows': [{'available': True, 'sources': [1]}]},
+            {'rows': [{'available': True, 'sources': 5}]},
+        ],
+    )
+    def test_answer_of_an_unexpected_shape(self, wi, write_alert, log_lines, monkeypatch, answer):
+        raw = json.dumps(answer).encode()
+        monkeypatch.setattr(whisper_client, '_http_post', lambda *a, **k: (200, raw, {}))
+        monkeypatch.setattr(wi, 'send_event', lambda *a: pytest.fail('sent'))
+        assert wi.main(['s', write_alert(data={'srcip': '185.220.101.1'}), '', '', '']) == 1
+        assert [line.split(' detail=')[0] for line in _errors(log_lines)] == ['whisper: error class=query']
+
+    def test_detail_is_bounded_and_has_no_url_query(self, wi, log_lines):
+        wi.log_error(wi.WhisperQueryError('no answer from https://relay.example.com/a?token=s3cret now'))
+        wi.log_error(wi.WhisperQueryError('GET "HTTP://relay.example.com?t=s3cret#x"' + 'y' * 5000))
+        first, second = _errors(log_lines)
+        assert first.endswith('detail=no answer from https://relay.example.com/a now')
+        assert 's3cret' not in second and len(second) < 400
+
+    def test_a_terminal_that_cannot_show_the_text(self, wi, log_lines, monkeypatch):
+        import io
+
+        monkeypatch.setattr('sys.stdout', io.TextIOWrapper(io.BytesIO(), encoding='ascii'))
+        wi.log_always('whisper: b\ufffdd')
+        assert log_lines() == ['whisper: b\ufffdd']
+
+
+class TestKeyOverPlainHttp:
+    def _run(self, wi, write_alert, tmp_path, url):
+        options = tmp_path / 'options'
+        options.write_text(json.dumps({'api_url': url}))
+        alert = write_alert(data={'srcip': '185.220.101.1', 'dstip': '8.8.8.8'})
+        return wi.main(['s', alert, '', '', '', str(options)])
+
+    @pytest.mark.parametrize('url', ['http://relay.example.com', 'ftp://relay.example.com'])
+    def test_run_stops_with_8_and_one_line(
+        self, wi, opened, write_alert, tmp_path, log_lines, monkeypatch, url
+    ):
+        monkeypatch.setenv('WHISPER_API_KEY', 's3cret-key')
+        assert self._run(wi, write_alert, tmp_path, url) == wi.ERR_AUTH == 8
+        assert opened == []
+        (line,) = log_lines()
+        assert line.startswith('whisper: error class=auth detail=') and 's3cret' not in line
+
+    def test_without_a_key_http_still_works(self, wi, opened, write_alert, tmp_path, log_lines, monkeypatch):
+        monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
+        assert self._run(wi, write_alert, tmp_path, 'http://relay.example.com') == 0
+        assert opened and log_lines() == []
+
+
+class TestUnreadableAlert:
+    def test_invalid_utf8_is_still_enriched(self, wi, write_alert, monkeypatch):
+        """A client chooses the bytes of its user name, and must not choose to go unnoticed."""
+        path = write_alert(data={'srcip': '185.220.101.1'}, full_log='user a@@b')
+        with open(path, 'rb') as f:
+            raw = f.read()
+        with open(path, 'wb') as f:
+            f.write(raw.replace(b'@@', b'\xff'))
+        seen = []
+
+        def fake_enrich(ioc, ioc_type, key, source_ref, *a, **k):
+            seen.append((ioc, source_ref['original_full_log']))
+            return {'integration': wi.INTEGRATION_NAME, 'whisper': {}}
+
+        monkeypatch.setattr(wi, 'enrich', fake_enrich)
+        monkeypatch.setattr(wi, 'send_event', lambda *a: 1)
+        assert wi.main(['s', path, '', '', '']) == 0
+        assert seen == [('185.220.101.1', 'user a\ufffdb')]
+
+    def test_nesting_too_deep_to_read_exits_7(self, wi, tmp_path):
+        bad = tmp_path / 'bad.alert'
+        bad.write_text('[' * 200_000)
+        assert wi.main(['s', str(bad), '', '', '']) == wi.ERR_INVALID_JSON
 
 
 def test_key_stays_out_of_everything_written(wi, write_alert, tmp_path, log_lines, monkeypatch, capsys):

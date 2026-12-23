@@ -11,7 +11,7 @@ COMPOSE_AGENT := $(COMPOSE) -f $(STACK_DIR)/docker-compose.agent.yml
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev-init dev-certs dev-up dev-up-basic dev-down dev-reset dev-restart dev-ps dev-logs \
+.PHONY: help dev-init dev-untrust-ca dev-certs dev-up dev-up-basic dev-down dev-reset dev-restart dev-ps dev-logs \
         dev-agent-up dev-agent-down dev-agent-logs dev-agent-demo \
         dev-whisper-install dev-whisper-uninstall dev-whisper-smoke dev-demo-enrich dev-acceptance \
         dev-logs-install dev-logs-smoke \
@@ -24,6 +24,9 @@ help: ## Show available targets
 
 dev-init: ## One-time setup: dev cert + /etc/hosts + trust CA (uses sudo)
 	cd $(STACK_DIR) && ./scripts/dev-init.sh
+
+dev-untrust-ca: ## Undo dev-init's CA trust: remove the dev root CA from this machine (uses sudo)
+	cd $(STACK_DIR) && ./scripts/dev-untrust-ca.sh
 
 dev-certs: ## Generate the Wazuh indexer TLS certs
 	cd $(STACK_DIR) && docker compose -f generate-indexer-certs.yml run --rm generator
@@ -149,7 +152,7 @@ dev-logs-smoke: ## Run the log-source poller once and show the spool + decoded a
 
 # --- Wazuh 5.0 assessment stack (dev/wazuh-5-single-node/) -------------------------------
 # A separate, pinned 5.0.0 stack used to assess compatibility (docs/wazuh-5.md). It shares
-# host ports with the 4.14.5 stack: run `make dev-down` first, never both at once.
+# host ports with the 4.14.12 stack: run `make dev-down` first, never both at once.
 STACK5_DIR     := dev/wazuh-5-single-node
 COMPOSE5       := docker compose -f $(STACK5_DIR)/docker-compose.yml
 # The spike overlays (issue #67): an enrolled agent and the finding enricher. Every overlay is
@@ -196,7 +199,7 @@ dev5-certs: ## 5.0: fetch the SHA-pinned cert tool, issue certs and credentials 
 	$(RUN5_TOOL) 'echo "$(WAZUH5_CERTS_TOOL_SHA256)  wazuh-certs-tool.sh" | sha256sum -c - && bash tools/utils/deployment/certificates-conf.sh --cert --copy --priv'; \
 	$(RUN5_TOOL) 'bash tools/utils/deployment/credentials-conf.sh'
 
-dev5-up: ## 5.0: start the stack (stop the 4.14.5 stack first)
+dev5-up: ## 5.0: start the stack (stop the 4.14.12 stack first)
 	$(COMPOSE5) up -d
 
 dev5-down: ## 5.0: stop the stack, agent and enricher included (keep data volumes)

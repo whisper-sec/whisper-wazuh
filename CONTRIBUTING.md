@@ -42,8 +42,7 @@ Both `main` and `develop` are protected:
 - Force-pushes and branch deletion are blocked.
 - All review conversations must be resolved before merge.
 - Stale approvals are dismissed when new commits are pushed.
-- `main` requires **1 approving review** from a non-admin author; `develop` is PR-gated with
-  no required approvals while the team is small.
+- Neither `main` nor `develop` requires an approving review yet.
 
 ## Commit messages
 
@@ -59,11 +58,13 @@ Common types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`.
 
 ## Dev setup
 
-The connector is **stdlib-only Python** (targets 3.10, the version the Wazuh manager ships) and
+The connector is **stdlib-only Python** (targets 3.10, the version Wazuh 4.14 ships) and
 POSIX-sh install scripts — no runtime dependencies. You only need dev tooling to lint and test:
 
 ```bash
-pip install ruff==0.6.9 pytest        # ruff pinned exactly as CI does; pytest unpinned
+# the versions and files CI installs, checked by hash
+pip install --require-hashes --only-binary :all: -r .github/requirements/requirements-lint.txt
+pip install --require-hashes --only-binary :all: -r .github/requirements/requirements-test.txt
 ruff check . && ruff format --check . && pytest -q
 pytest tests/contract                  # optional: the live graph and MCP server, not part of CI
 ```
@@ -75,6 +76,22 @@ To exercise the integration against a real stack, there's a single-node Wazuh (m
 dashboard) under [`dev/`](dev/). `make help` lists every target; `make dev-up` brings the stack up
 and `make dev-whisper-smoke` runs a quick connector check. See [dev/README.md](dev/README.md).
 
+## Dependencies of the pipeline
+
+Actions in `.github/workflows/` are pinned by commit, Python packages by hash and the images of the 4.x
+dev stack by digest. Dependabot proposes updates every week. `.github/dependabot.yml` lists what it does
+not cover. The head of each file in `.github/requirements/` has the command that writes it again.
+
+After a new nfpm version in `release.yml`, build both packages and install them for real, the `.rpm` in
+the Wazuh manager image and the `.deb` in a Debian or Ubuntu image.
+
+## Releasing
+
+Releases are tagged on `main`, as `vX.Y.Z`. The tag must match `CONNECTOR_VERSION` in
+`integrations/whisper/whisper_client.py`, and its commit must be on `main`, or the release workflow
+stops. The workflow builds the tarball, the `.deb` and the `.rpm`, signs a build attestation for each file
+and creates the GitHub release.
+
 ## Code style
 
 Match the surrounding code. Keep the connector dependency-free (stdlib only) so it runs on an
@@ -83,8 +100,8 @@ test suite parses them with `sh -n` to enforce it.
 
 ## Reporting issues
 
-Open a GitHub issue with enough context to reproduce or act on it. For security-sensitive
-reports, contact the maintainers privately rather than filing a public issue.
+Open a GitHub issue with enough context to reproduce or act on it. Report a security problem
+[privately](https://github.com/whisper-sec/whisper-wazuh/security/advisories/new), not in a public issue.
 
 ## License
 
