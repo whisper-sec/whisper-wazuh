@@ -1,0 +1,74 @@
+name: Contract
+
+# Checks the bundle against the live Whisper graph and MCP server (tests/contract). They change
+# without a release here, and the mocked unit tests cannot notice. Not part of the pull request
+# checks: a change on the live side must not block an unrelated pull request.
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+# Never two at once: they would share the keyless query limit and could open the issue twice.
+concurrency:
+  group: contract
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: live contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # open or update the one issue on failure
+    env:
+      WHISPER_CONTRACT_REPORT: ${{ github.workspace }}/contract-report.md
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install pytest
+
+      - name: pytest (live contract)
+        timeout-minutes: 5
+        env:
+          # A Free plan key. Without it the MCP and keyed checks are skipped, with the reason.
+          WHISPER_API_KEY: ${{ secrets.WHISPER_API_KEY }}
+        run: |
+          if [ -z "$WHISPER_API_KEY" ]; then
+            echo "::warning::the WHISPER_API_KEY secret is not set: the MCP and keyed checks are skipped"
+          fi
+          pytest tests/contract
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "$WHISPER_CONTRACT_REPORT" ]; then cat "$WHISPER_CONTRACT_REPORT" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # The report holds text from live answers, so it only ever travels as a file.
+      - name: Open or update the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: 'contract: fix the failing check against the live graph'
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          {
+            printf 'The bundle no longer matches the live Whisper graph or MCP server: %s\n\n' "$RUN_URL"
+            cat "$WHISPER_CONTRACT_REPORT" || echo 'The run failed before it wrote a report. See its log.'
+          } > issue.md
+          number="$(gh issue list --state open --limit 1000 --json number,title \
+            --jq '[.[] | select(.title == env.TITLE) | .number] | min // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file issue.md
+          else
+            gh issue create --title "$TITLE" --label bug --body-file issue.md
+          fi

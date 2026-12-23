@@ -65,6 +65,7 @@ POSIX-sh install scripts — no runtime dependencies. You only need dev tooling 
 ```bash
 pip install ruff==0.6.9 pytest        # ruff pinned exactly as CI does; pytest unpinned
 ruff check . && ruff format --check . && pytest -q
+pytest tests/contract                  # optional: the live graph and MCP server, not part of CI
 ```
 
 Run that before you open a PR — it's exactly what CI runs. `ruff` is configured in
