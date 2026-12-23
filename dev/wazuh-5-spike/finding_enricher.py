@@ -1,6 +1,6 @@
 """Wazuh 5.0 option (b) spike (issue #67): enrich findings without the <integration> hook.
 
-Wazuh 5.0.0-rc2 ships no integratord, so nothing runs a script per alert. This poller is the
+Wazuh 5.0 ships no integratord, so nothing runs a script per alert. This poller is the
 trigger instead. It reads `wazuh-findings-v5-*` through the indexer API, runs the shipped
 connector's own IOC guard and `enrich()` on a finding's public IP, and writes the result as its own
 document in `whisper-enrichment-v5`, keyed to the finding. It never writes to the findings.
@@ -54,7 +54,7 @@ ADMIN_PASSWORD_KEY = 'WAZUH_INDEXER_ADMIN_PASSWORD'
 TEMPLATE_FILE = HERE / 'whisper-enrichment-template.json'
 
 # The finding's fields that can carry an IOC, as ECS paths. Only `source.ip` was observed on
-# 5.0.0-rc2 (an sshd event); the others are ECS names that the same stream is expected to use.
+# 5.0.0 (an sshd event); the others are ECS names that the same stream is expected to use.
 # `related.ip` is left out on purpose: it aggregates every address of the event.
 FINDING_FIELD_PATHS: 'tuple[tuple[str, str], ...]' = (
     ('source.ip', 'ip'),
@@ -151,9 +151,12 @@ def enrichment_doc_id(finding_id: str, ioc: str) -> str:
 
 
 def build_enrichment_doc(
-    hit: dict, ioc: str, ioc_type: str, field_path: str, whisper: dict, now: 'str | None' = None
+    w, hit: dict, ioc: str, ioc_type: str, field_path: str, whisper: dict, now: 'str | None' = None
 ) -> dict:
-    """The stored document: a link to the finding, the IOC, and the connector's `whisper` payload."""
+    """The stored document: a link to the finding, the IOC, and the connector's `whisper` payload.
+
+    The ids go through the connector's `get_nested`: a finding may carry `wazuh.rule: null`.
+    """
     source = hit.get('_source') or {}
     return {
         '@timestamp': now or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z',
@@ -161,8 +164,8 @@ def build_enrichment_doc(
             'id': hit['_id'],
             'index': hit['_index'],
             'timestamp': source.get('@timestamp'),
-            'rule': {'id': (source.get('wazuh') or {}).get('rule', {}).get('id')},
-            'agent': {'id': (source.get('wazuh') or {}).get('agent', {}).get('id')},
+            'rule': {'id': w.get_nested(source, 'wazuh.rule.id')},
+            'agent': {'id': w.get_nested(source, 'wazuh.agent.id')},
         },
         'ioc': ioc,
         'ioc_type': ioc_type,
@@ -330,7 +333,7 @@ class Poller:
             try:
                 whisper = self._whisper_for(ioc, ioc_type, agent_id, source_ref)
                 outcome = create_enrichment(
-                    self.indexer, doc_id, build_enrichment_doc(hit, ioc, ioc_type, path, whisper)
+                    self.indexer, doc_id, build_enrichment_doc(self.w, hit, ioc, ioc_type, path, whisper)
                 )
             except (self.w.WhisperError, RuntimeError, OSError) as exc:
                 # Not recorded as seen: the next poll retries this finding's missing documents.

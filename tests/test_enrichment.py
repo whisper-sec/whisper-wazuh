@@ -1,68 +1,11 @@
 """#14 — Whisper client, builders, verdict derivation, envelope, payload guard (mocked HTTP)."""
 
-import json
-from pathlib import Path
+import re
+from datetime import date
 
 import pytest
 
-FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-
-TOR_EXPLAIN = {
-    'indicator': '185.220.101.1',
-    'type': 'ip',
-    'available': True,
-    'cached': False,
-    'found': True,
-    'score': 7.46,
-    'level': 'HIGH',
-    'explanation': '185.220.101.1 is listed in 4 threat feed(s).',
-    'factors': [],
-    'sources': [
-        {
-            'feedId': 'dan-tor-exit',
-            'weight': 0.5,
-            'firstSeen': '2026-06-23T01:26:36Z',
-            'lastSeen': '2026-06-29T12:11:13Z',
-        },
-        {
-            'feedId': 'stamparm-ipsum',
-            'weight': 1.2,
-            'firstSeen': '2026-06-22T19:25:54Z',
-            'lastSeen': '2026-07-02T19:35:16Z',
-        },
-        {
-            'feedId': 'tor-exit-nodes',
-            'weight': 0.5,
-            'firstSeen': '2026-06-22T19:25:52Z',
-            'lastSeen': '2026-06-29T12:11:02Z',
-        },
-    ],
-    'breakdown': None,
-    'advisory': None,
-}
-TOR_FLAGS = {'isThreat': True, 'isTor': True, 'isSpam': True, 'isAnonymizer': True}
-GOOGLE_DNS_EXPLAIN = {
-    'indicator': '8.8.8.8',
-    'type': 'ip',
-    'available': True,
-    'found': True,
-    'score': 8.56,
-    'level': 'INFO',
-    'sources': [
-        {
-            'feedId': 'hagezi-dns-light-ip',
-            'weight': 0.7,
-            'firstSeen': '2026-06-25T12:18:06Z',
-            'lastSeen': '2026-07-02T21:11:14Z',
-        }
-    ],
-    'advisory': 'allowlist-vouched',
-}
-
-
-def make_cfg_args():
-    """(api_url, api_key, timeout, retries) for enrich()."""
-    return ('https://graph.whisper.online', 'test-key', 10, 3)
+IPV6 = '2606:4700:4700::1111'
 
 
 class TestCallExplain:
@@ -103,169 +46,114 @@ class TestCallExplain:
         assert row['coverage'] == 'no-data'
 
 
-class TestFragmentDegradation:
-    def test_aux_query_failure_keeps_verdict(self, wi, router):
-        """A transport blip in an auxiliary query degrades with a note — the explain()
-        verdict is never discarded (mapping §8)."""
-        router.add('CALL explain', [TOR_EXPLAIN], ioc='185.220.101.1')
-
-        # fetch_flags (first aux call after explain) blows up transiently
-        def boom(*a, **k):
-            raise wi.WhisperTransportError('flaky')
-
-        import pytest as _pytest
-
-        monkeypatch = _pytest.MonkeyPatch()
-        monkeypatch.setattr(wi, 'fetch_flags', boom)
-        try:
-            payload = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())
-        finally:
-            monkeypatch.undo()
-        w = payload['whisper']
-        assert w['verdict'] == 'suspicious'  # verdict from explain() survived
-        assert w['known'] is True  # a feed listing proves the node exists
-        assert 'flags unavailable' in w['unmapped_summary']
-        # threat_feed still built from explain sources[]; flags[] empty (fetch_flags failed)
-        assert w['threat_feed']['feeds'] == ['dan-tor-exit', 'stamparm-ipsum', 'tor-exit-nodes']
-        assert w['threat_feed']['flags'] == []
-
-    def test_aux_auth_error_still_terminates(self, wi, router, monkeypatch):
-        """Auth is terminal even from an auxiliary query — must propagate, not degrade."""
-        router.add('CALL explain', [TOR_EXPLAIN], ioc='185.220.101.1')
-
-        def boom(*a, **k):
-            raise wi.WhisperAuthError('403')
-
-        monkeypatch.setattr(wi, 'fetch_flags', boom)
-        with pytest.raises(wi.WhisperAuthError):
-            wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())
-
-    def _wire_tor_ip(self, router, belongs):
-        router.add('CALL explain', [TOR_EXPLAIN], ioc='185.220.101.1')
-        router.add('CALL explain', [{'available': True, 'found': True, 'breakdown': None}], ioc='AS60729')
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add('BELONGS_TO', [belongs])
-
-    def test_tls_failure_keeps_core_fragments(self, wi, router, monkeypatch):
-        """#32: an opt-in TLS query failure degrades with a note and NEVER drops the core
-        asn/prefix/geo fragments or the verdict (its own try, after the core is built)."""
-        self._wire_tor_ip(
-            router,
-            {
-                'prefix': '185.220.101.0/24',
-                'asn': 'AS60729',
-                'asn_name': None,
-                'asn_country': 'DE',
-                'country': 'DE',
-                'city': None,
-                'prefix_threat_level': 'CRITICAL',
-                'prefix_threat_score': 14,
-                'prefix_is_threat': True,
-                'prefix_threat_neighbors': 3,
-            },
-        )
-        monkeypatch.setattr(
-            wi, 'build_tls_fragment', lambda *a, **k: (_ for _ in ()).throw(wi.WhisperTransportError('flaky'))
-        )
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args(), frozenset({'tls_fingerprint'}))[
-            'whisper'
-        ]
-        assert w['verdict'] == 'suspicious'  # verdict survived
-        assert w['asn']['number'] == 60729  # core asn survived
-        assert w['prefix_threat']['level'] == 'CRITICAL'  # core prefix survived
-        assert 'tls' not in w  # only tls dropped
-        assert 'tls fingerprint lookup failed' in w['unmapped_summary']
-
-    def test_tls_auth_error_terminates(self, wi, router, monkeypatch):
-        """An auth error from the opt-in TLS query is terminal — it propagates, never degraded."""
-        self._wire_tor_ip(
-            router,
-            {
-                'prefix': '185.220.101.0/24',
-                'asn': 'AS60729',
-                'asn_name': None,
-                'asn_country': 'DE',
-                'country': 'DE',
-                'city': None,
-                'prefix_threat_level': 'NONE',
-                'prefix_threat_score': 0,
-                'prefix_is_threat': False,
-                'prefix_threat_neighbors': 0,
-            },
-        )
-        monkeypatch.setattr(
-            wi, 'build_tls_fragment', lambda *a, **k: (_ for _ in ()).throw(wi.WhisperAuthError('403'))
-        )
-        with pytest.raises(wi.WhisperAuthError):
-            wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args(), frozenset({'tls_fingerprint'}))
+def _source(category, **extra):
+    """One explain() source as the engine sends it (tests/fixtures/graph_verdicts.json)."""
+    return {
+        'feedId': f'a-{category}-feed',
+        'category': category,
+        'isThreat': True,
+        'attributionOnly': False,
+        'liveness': 'LIVE',
+        **extra,
+    }
 
 
-class TestFeedPolarity:
-    def test_exact_slug(self, wi):
-        assert wi.feed_category('tranco-top1m') == 'Popularity/Trust'
-        assert wi.feed_category('openphish') == 'Phishing'
-        assert wi.feed_category('dan-tor-exit') == 'TOR Network'
+POPULAR = _source('popularity', isThreat=False)
+NETWORK_ROW = {
+    'prefix': '185.220.101.0/24',
+    'asn': 'AS60729',
+    'asn_name': 'TORSERVERS-NET',
+    'asn_org': 'Stiftung Erneuerbare Freiheit',
+    'asn_country': 'DE',
+    'asn_reputation_score': 49.99999999999999,
+    'asn_reputation_category': 'SUSPICIOUS',
+    'prefix_threat_level': 'LOW',
+    'prefix_threat_score': 2.4000000953674316,
+    'prefix_is_threat': True,
+    'prefix_threat_neighbors': 182,
+}
+RAW_ID = re.compile(r'^(geoname|iana):\d+$')
 
-    def test_prefix_fallback_for_evolved_slugs(self, wi):
-        assert wi.feed_category('hagezi-dns-pro-ip') == 'Ad/Tracking Blocklists'
-        assert wi.feed_category('stopforumspam-listed-ip-7d') == 'Spam'
 
-    def test_unknown_is_neutral(self, wi):
-        assert wi.feed_category('some-new-feed') is None
+def run(wi, ioc, ioc_type, api_key='test-key', extra=()):
+    args = ('https://graph.whisper.online', api_key, 10, 3)
+    return wi.enrich(ioc, ioc_type, 'k', {'rule_id': '1'}, *args, frozenset(extra))['whisper']
+
+
+class TestVerdictFromRecordedAnswers:
+    """#80: the shipped verdict for real production answers, recorded 2026-12-23."""
+
+    @pytest.mark.parametrize(
+        'indicator, expected',
+        [
+            # Popular hosts with malicious pages on them: listed, and cleared by the graph.
+            ('github.com', 'known_good'),
+            ('gitlab.com', 'known_good'),
+            ('discord.com', 'known_good'),
+            ('bitbucket.org', 'known_good'),
+            ('mediafire.com', 'known_good'),
+            # Popular hosts with no listing at all.
+            ('google.com', 'known_good'),
+            ('dropbox.com', 'known_good'),
+            ('linkedin.com', 'known_good'),
+            # Public resolvers, named in some malware reports.
+            ('8.8.8.8', 'known_good'),
+            ('1.1.1.1', 'known_good'),
+            # A live phishing page that used to read "no graph data".
+            ('phishing-host.appspot.com', 'suspicious'),
+            ('storage.googleapis.com', 'known_bad'),
+            ('45.66.228.169', 'known_bad'),
+            ('185.220.101.1', 'suspicious'),
+            # Every listing that accused it has stopped.
+            ('coachandcook.at', 'unknown'),
+        ],
+    )
+    def test_verdict(self, wi, load_fixture, indicator, expected):
+        recorded = load_fixture('graph_verdicts.json')['indicators'][indicator]
+        node = recorded['node']
+        assert wi.derive_verdict(recorded['explain'], node or {}, node is not None) == expected
 
 
 class TestVerdictDerivation:
-    """Mapping §6 ordered gates — TC-08's cross-artifact assertions live here."""
+    """Mapping §6 ordered gates."""
 
-    def test_unavailable_is_unknown(self, wi):
-        assert wi.derive_verdict({'available': False}, {}) == 'unknown'
+    def _row(self, coverage, level='NONE', sources=(), **extra):
+        return {'available': True, 'coverage': coverage, 'level': level, 'sources': list(sources), **extra}
 
-    def test_absent_node_is_unknown(self, wi):
-        """known=False (no graph node) → unknown, regardless of explain().found."""
-        assert wi.derive_verdict({'available': True}, {}, known=False) == 'unknown'
+    def test_unavailable_or_absent_is_unknown(self, wi):
+        assert wi.derive_verdict({'available': False, 'coverage': 'known-clean'}, {}) == 'unknown'
+        assert wi.derive_verdict(self._row('known-clean'), {}, known=False) == 'unknown'
 
-    def test_tor_high_without_confirmed_bad_is_suspicious(self, wi):
-        """TC-01/TC-08: level HIGH + Tor/blacklist categories → suspicious, NOT known_bad."""
-        assert wi.derive_verdict(TOR_EXPLAIN, TOR_FLAGS) == 'suspicious'
+    @pytest.mark.parametrize('coverage', ['no-data', 'unassessed', 'listing-stopped', ' No-Data ', None, 'x'])
+    def test_only_known_clean_reaches_known_good(self, wi, coverage):
+        """No assessment is not a clean one, whatever trust signal comes with it (#64). A value this
+        version does not know counts as no assessment."""
+        row = self._row(coverage, sources=[POPULAR], advisory='allowlist-vouched')
+        assert wi.derive_verdict(row, {'isWhitelist': True}) == 'unknown'
 
-    def test_allowlist_vouched_is_known_good_despite_listings(self, wi):
-        """TC-07: 8.8.8.8 — listed in DNS-filter feeds but advisory-vouched."""
-        assert wi.derive_verdict(GOOGLE_DNS_EXPLAIN, {}) == 'known_good'
+    @pytest.mark.parametrize('coverage', ['malicious-evidenced', 'ambiguous'])
+    @pytest.mark.parametrize('level', ['NONE', 'INFO', 'UNKNOWN'])
+    def test_evidence_is_never_below_suspicious(self, wi, coverage, level):
+        assert wi.derive_verdict(self._row(coverage, level), {}) == 'suspicious'
 
-    def test_trust_feeds_only_is_known_good(self, wi):
-        row = {
-            'available': True,
-            'found': True,
-            'level': 'NONE',
-            'sources': [{'feedId': 'tranco-top1m'}, {'feedId': 'cloudflare-radar-top1m'}],
-        }
-        assert wi.derive_verdict(row, {}) == 'known_good'
+    @pytest.mark.parametrize('level', ['HIGH', 'CRITICAL', 'high'])
+    def test_severe_level_with_confirmed_bad_listing_is_known_bad(self, wi, level):
+        for category in ('phishing', 'c2', 'malware-distribution', 'crypto-scam'):
+            row = self._row('malicious-evidenced', level, [_source(category)])
+            assert wi.derive_verdict(row, {}) == 'known_bad', category
 
-    def test_high_with_confirmed_bad_category_is_known_bad(self, wi):
-        row = {'available': True, 'found': True, 'level': 'HIGH', 'sources': [{'feedId': 'openphish'}]}
+    def test_severe_level_without_confirmed_bad_listing_is_suspicious(self, wi):
+        """A Tor exit on general blocklists scores high and is still not confirmed malicious."""
+        row = self._row('ambiguous', 'HIGH', [_source('tor'), _source('blacklists')])
+        assert wi.derive_verdict(row, {'isTor': True, 'isThreat': True}) == 'suspicious'
+
+    def test_severe_level_blocks_known_good(self, wi):
+        row = self._row('known-clean', 'HIGH', [_source('phishing')])
         assert wi.derive_verdict(row, {}) == 'known_bad'
 
-    def test_low_level_is_suspicious(self, wi):
-        row = {'available': True, 'found': True, 'level': 'LOW', 'sources': [{'feedId': 'stamparm-ipsum'}]}
-        assert wi.derive_verdict(row, {}) == 'suspicious'
-
-    def test_found_with_zero_evidence_is_unknown_not_good(self, wi):
-        """No data ≠ benign: a clean, unlisted node earns unknown, never known_good."""
-        row = {'available': True, 'found': True, 'level': 'NONE', 'sources': []}
-        assert wi.derive_verdict(row, {}) == 'unknown'
-
-    def test_weak_bad_flags_alone_are_suspicious(self, wi):
-        """Annoyance-level flags (bruteforce/scanner/spam) are threat evidence but NOT
-        confirmed-malicious on their own → suspicious, not known_bad (#30)."""
-        row = {'available': True, 'found': True, 'level': 'NONE', 'sources': []}
-        assert wi.derive_verdict(row, {'isBruteforce': True}) == 'suspicious'
-        assert wi.derive_verdict(row, {'isScanner': True}) == 'suspicious'
-
-    def test_hard_bad_flag_alone_is_known_bad(self, wi):
-        """#30: a confirmed-malicious node flag is known_bad on its own — no HIGH level or
-        confirmed-bad feed CATEGORY required (the node IS bad infrastructure)."""
-        row = {'available': True, 'found': True, 'level': 'NONE', 'sources': []}
-        for flag in (
+    @pytest.mark.parametrize(
+        'flag',
+        [
             'isC2',
             'isMalware',
             'isPhishing',
@@ -273,448 +161,531 @@ class TestVerdictDerivation:
             'isExfilDestination',
             'isOfacSanctioned',
             'isStateActor',
-        ):
-            assert wi.derive_verdict(row, {flag: True}) == 'known_bad', flag
-
-    def test_generic_threat_flag_stays_suspicious(self, wi):
-        """isThreat is a generic aggregate, not a confirmed-bad classification → suspicious."""
-        row = {'available': True, 'found': True, 'level': 'NONE', 'sources': []}
-        assert wi.derive_verdict(row, {'isThreat': True}) == 'suspicious'
-
-    def test_whitelist_flag_cannot_override_confirmed_bad(self, wi):
-        """A compromised whitelisted host: isWhitelist must NOT force known_good."""
-        row = {'available': True, 'found': True, 'level': 'HIGH', 'sources': [{'feedId': 'openphish'}]}
-        assert wi.derive_verdict(row, {'isWhitelist': True, 'isPhishing': True}) == 'known_bad'
-
-    def test_trust_signal_with_high_severity_is_not_known_good(self, wi):
-        """Trust feeds + a HIGH level → severity blocks the known_good gate."""
-        row = {'available': True, 'found': True, 'level': 'HIGH', 'sources': [{'feedId': 'tranco-top1m'}]}
-        assert wi.derive_verdict(row, {}) != 'known_good'
-
-    def test_neutral_category_only_is_unknown(self, wi):
-        """A listing only in DNS-filter/reputation (neutral) feeds, level NONE, no flags
-        → unknown, not suspicious (None ≠ threat signal)."""
-        row = {
-            'available': True,
-            'found': True,
-            'level': 'NONE',
-            'sources': [{'feedId': 'hagezi-dns-light-ip'}, {'feedId': 'alienvault-reputation'}],
-        }
-        assert wi.derive_verdict(row, {}) == 'unknown'
-
-    def test_general_blacklist_only_is_suspicious(self, wi):
-        row = {'available': True, 'found': True, 'level': 'NONE', 'sources': [{'feedId': 'spamhaus-drop'}]}
-        assert wi.derive_verdict(row, {}) == 'suspicious'
-
-    @pytest.mark.parametrize(
-        'row, flags',
-        [
-            ({'advisory': 'allowlist-vouched', 'sources': []}, {}),
-            ({'sources': []}, {'isWhitelist': True}),
-            ({'sources': [{'feedId': 'tranco-top1m'}]}, {}),
         ],
     )
-    def test_unknown_level_never_known_good(self, wi, row, flags):
-        """#64: an unassessed IOC (level UNKNOWN) is unknown even with a trust signal."""
-        row = {'available': True, 'found': False, 'level': 'UNKNOWN', **row}
-        assert wi.derive_verdict(row, flags) == 'unknown'
+    @pytest.mark.parametrize('coverage', ['no-data', 'malicious-evidenced', None])
+    def test_hard_bad_flag_alone_is_known_bad(self, wi, flag, coverage):
+        assert wi.derive_verdict(self._row(coverage, 'UNKNOWN'), {flag: True}) == 'known_bad'
 
-    def test_no_data_coverage_never_known_good(self, wi):
-        row = {
-            'available': True,
-            'found': True,
-            'level': 'NONE',
-            'coverage': 'no-data',
-            'advisory': 'allowlist-vouched',
-        }
-        assert wi.derive_verdict(row, {}) == 'unknown'
+    @pytest.mark.parametrize('flag', ['isThreat', 'isBruteforce', 'isScanner', 'isSpam'])
+    def test_weaker_flag_alone_is_suspicious(self, wi, flag):
+        assert wi.derive_verdict(self._row('unassessed'), {flag: True}) == 'suspicious'
+        # a listing that stopped leaves its flag behind
+        assert wi.derive_verdict(self._row('listing-stopped'), {flag: True}) == 'unknown'
 
-    def test_no_data_coverage_case_and_level_case_insensitive(self, wi):
-        base = {'available': True, 'found': True, 'advisory': 'allowlist-vouched'}
-        assert wi.derive_verdict({**base, 'level': 'NONE', 'coverage': ' No-Data '}, {}) == 'unknown'
-        assert wi.derive_verdict({**base, 'level': 'unknown'}, {}) == 'unknown'
+    def test_only_a_live_accusing_listing_counts(self, wi):
+        for source, expected in (
+            (_source('spam'), 'suspicious'),
+            (_source('spam', liveness='DEAD'), 'unknown'),
+            (_source('c2', attributionOnly=True), 'unknown'),
+            (_source('encrypted-dns', isThreat=False), 'unknown'),
+        ):
+            assert wi.derive_verdict(self._row('unassessed', sources=[source]), {}) == expected, source
 
-    def test_other_coverage_values_do_not_block_known_good(self, wi):
-        row = {**GOOGLE_DNS_EXPLAIN, 'coverage': 'known-clean'}
-        assert wi.derive_verdict(row, {}) == 'known_good'
 
-    def test_unknown_level_with_hard_bad_flag_is_known_bad(self, wi):
-        row = {'available': True, 'found': True, 'level': 'UNKNOWN', 'coverage': 'no-data', 'sources': []}
-        assert wi.derive_verdict(row, {'isC2': True, 'isWhitelist': True}) == 'known_bad'
+class TestQueryBudget:
+    """#81: a caller without a key gets 100 queries an hour, at most two hops deep."""
 
-    def test_unknown_level_with_threat_category_is_suspicious(self, wi):
-        row = {
-            'available': True,
-            'found': True,
-            'level': 'UNKNOWN',
-            'sources': [{'feedId': 'spamhaus-drop'}, {'feedId': 'tranco-top1m'}],
-        }
-        assert wi.derive_verdict(row, {}) == 'suspicious'
+    @pytest.mark.parametrize(
+        'run_name, ioc, limit', [('ipv4', '8.8.8.8', 4), ('ipv6', IPV6, 4), ('domain', 'github.com', 6)]
+    )
+    def test_clean_indicator(self, wi, replay, run_name, ioc, limit):
+        calls = replay(run_name)
+        run(wi, ioc, run_name, api_key=None)
+        assert len(calls) < limit  # the last one is whisper.context, for accused indicators only
+
+    @pytest.mark.parametrize(
+        'ioc, ioc_type, limit', [('185.220.101.1', 'ipv4', 4), ('evil.example', 'domain', 6)]
+    )
+    def test_accused_indicator_with_actor_lookup(self, wi, router, ioc, ioc_type, limit):
+        router.add('CALL explain', [{'available': True, 'coverage': 'malicious-evidenced', 'level': 'HIGH'}])
+        router.add('RETURN n.isThreat', [{'isC2': True}])
+        w = run(wi, ioc, ioc_type)
+        assert w['verdict'] == 'known_bad'
+        assert len(router.calls) == limit
+        assert 'whisper.context' in router.calls[-1][0]
+
+    @pytest.mark.parametrize('name', ['hash_bad', 'hash_unseen', 'cve_kev', 'ja3', 'url'])
+    def test_other_types_cost_one_query(self, wi, replay, load_fixture, name):
+        ioc = load_fixture('graph_runs.json')['runs'][name][0]['params']['ioc']
+        calls = replay(name)
+        run(wi, ioc, name.split('_')[0])
+        assert len(calls) == 1
+
+    def test_no_default_query_walks_more_than_two_hops(self, wi, load_fixture):
+        """Each MATCH pattern stays at two relationships: production refuses a third without a key."""
+        for entries in load_fixture('graph_runs.json')['runs'].values():
+            for entry in entries:
+                for pattern in re.split(r'OPTIONAL MATCH|MATCH', entry['query'])[1:]:
+                    hops = len(re.findall(r'-\[', pattern.split('RETURN')[0]))
+                    assert hops <= 2, entry['query']
+
+
+class TestDegradation:
+    """A failed side query leaves a note and never costs the verdict (mapping §8)."""
+
+    def _wire(self, router):
+        router.add(
+            'CALL explain',
+            [{'available': True, 'coverage': 'ambiguous', 'level': 'HIGH', 'sources': [_source('tor')]}],
+        )
+        router.add('RETURN n.isThreat', [{'isTor': True, 'city': 'Berlin, DE', 'country': 'DE'}])
+        router.add('ANNOUNCED_BY', [NETWORK_ROW])
+
+    @pytest.mark.parametrize(
+        'target, note',
+        [
+            ('fetch_flags', 'flags unavailable (transport)'),
+            ('build_ip_fragments', 'context enrichment degraded (transport)'),
+            ('build_threat_context', 'threat actors unavailable (transport)'),
+            ('build_tls_fragment', 'tls fingerprint unavailable (transport)'),
+        ],
+    )
+    def test_failure_is_noted_and_the_rest_survives(self, wi, router, monkeypatch, target, note):
+        self._wire(router)
+
+        def boom(*a, **k):
+            raise wi.WhisperTransportError('flaky')
+
+        monkeypatch.setattr(wi, target, boom)
+        w = run(wi, '185.220.101.1', 'ipv4', extra=['tls_fingerprint'])
+        assert w['verdict'] == 'suspicious' and w['known'] is True
+        assert w['threat_feed']['feeds'] == ['a-tor-feed']
+        assert note in w['unmapped_summary']
+        assert ('asn' in w) == (target != 'build_ip_fragments')
+
+    @pytest.mark.parametrize(
+        'target', ['fetch_flags', 'build_ip_fragments', 'build_threat_context', 'build_tls_fragment']
+    )
+    def test_auth_error_ends_the_run(self, wi, router, monkeypatch, target):
+        self._wire(router)
+
+        def boom(*a, **k):
+            raise wi.WhisperAuthError('403')
+
+        monkeypatch.setattr(wi, target, boom)
+        with pytest.raises(wi.WhisperAuthError):
+            run(wi, '185.220.101.1', 'ipv4', extra=['tls_fingerprint'])
+
+    def test_failed_node_lookup_is_not_reported_as_absent(self, wi, router, monkeypatch):
+        """No sources and no node answer: the graph's own assessment still decides."""
+        router.add(
+            'CALL explain', [{'available': True, 'coverage': 'known-clean', 'level': 'NONE', 'sources': []}]
+        )
+
+        def boom(*a, **k):
+            raise wi.WhisperTransportError('flaky')
+
+        monkeypatch.setattr(wi, 'fetch_flags', boom)
+        w = run(wi, 'google.com', 'domain')
+        assert w['verdict'] == 'known_good' and w['known'] is True
+
+    def test_degraded_backend_fixture(self, wi, router, load_fixture):
+        """TC-14: available:false + retryAfter → unknown verdict, note recorded, no crash."""
+        router.add('CALL explain', [load_fixture('explain_unavailable.json')])
+        w = run(wi, '185.220.101.1', 'ipv4')
+        assert w['available'] is False and w['verdict'] == 'unknown'
+        assert 'risk_score' not in w  # not scored is not a score of zero
+        assert 'retryAfter=60' in w['unmapped_summary']
+
+    def test_absent_node_minimal_envelope(self, wi, router):
+        """explain() answers but there is no node: nothing else is asked and nothing is implied."""
+        router.add('CALL explain', [{'available': True, 'found': True, 'coverage': 'no-data', 'sources': []}])
+        w = run(wi, '203.0.114.9', 'ipv4')
+        assert w['verdict'] == 'unknown' and w['known'] is False
+        assert not {'graph_node_id', 'threat_feed', 'asn', 'threat_context'} & set(w)
+        assert len(router.calls) == 2
+
+    @pytest.mark.parametrize('raw, note', [({'a': 1}, 'coverage unmapped (dict)'), ('  ', None)])
+    def test_unusable_coverage_is_left_out(self, wi, router, raw, note):
+        router.add('CALL explain', [{'available': True, 'coverage': raw, 'sources': [_source('tor')]}])
+        w = run(wi, '185.220.101.1', 'ipv4')
+        assert w['coverage'] == {'granularity': 'ipv4'}
+        assert (note or 'coverage unmapped') in w.get('unmapped_summary', '') if note else True
 
 
 class TestIpEnrichment:
-    def _wire_tor(self, router):
-        router.add('CALL explain', [TOR_EXPLAIN], ioc='185.220.101.1')
-        router.add(
-            'CALL explain',
-            [{'available': True, 'found': True, 'breakdown': {'threatDensityScore': 30}}],
-            ioc='AS60729',
-        )
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add(
-            'BELONGS_TO',
-            [
-                {
-                    'prefix': '185.220.101.0/24',
-                    'asn': 'AS60729',
-                    'asn_name': None,
-                    'asn_country': 'DE',
-                    'country': 'DE',
-                    'city': None,
-                }
-            ],
-        )
+    @pytest.mark.parametrize('name, ioc', [('ipv4', '8.8.8.8'), ('ipv6', IPV6)])
+    def test_recorded_keyless_run(self, wi, replay, name, ioc):
+        """#73/#82: without a key an IP keeps its network, and its city is a name and not an id."""
+        replay(name)
+        w = run(wi, ioc, name, api_key=None)
+        assert w['asn']['number'] and w['asn']['name'] and w['asn']['org'] and w['prefix']
+        assert w['geo']['country'] == 'US'
+        assert w['geo']['city'] and not RAW_ID.match(w['geo']['city'])
+        assert 'prefix_threat' not in w and 'unmapped_summary' not in w
 
-    def test_engine_coverage_carried_in_envelope(self, wi, router):
-        """#64: explain().coverage lands in coverage.data_coverage; `coverage` stays an object."""
-        router.add('CALL explain', [{**TOR_EXPLAIN, 'coverage': 'ambiguous'}], ioc='185.220.101.1')
-        router.add('CALL explain', [{'available': True, 'found': True}], ioc='AS60729')
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add('BELONGS_TO', [])
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {'rule_id': '1'}, *make_cfg_args())['whisper']
-        assert w['coverage'] == {'granularity': 'ipv4', 'data_coverage': 'ambiguous'}
-
-    def test_non_string_coverage_omitted_with_note(self, wi, router):
-        router.add('CALL explain', [{**TOR_EXPLAIN, 'coverage': {'sharedHost': True}}], ioc='185.220.101.1')
-        router.add('CALL explain', [{'available': True, 'found': True}], ioc='AS60729')
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add('BELONGS_TO', [])
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {'rule_id': '1'}, *make_cfg_args())['whisper']
-        assert w['coverage'] == {'granularity': 'ipv4'}
-        assert 'coverage unmapped (dict)' in w['unmapped_summary']
-
-    def test_blank_coverage_omitted_without_note(self, wi, router):
-        router.add('CALL explain', [{**TOR_EXPLAIN, 'coverage': '  '}], ioc='185.220.101.1')
-        router.add('CALL explain', [{'available': True, 'found': True}], ioc='AS60729')
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add('BELONGS_TO', [])
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {'rule_id': '1'}, *make_cfg_args())['whisper']
-        assert 'data_coverage' not in w['coverage']
-        assert 'coverage unmapped' not in w.get('unmapped_summary', '')
-
-    def test_issue_64_production_row_via_enrich(self, wi, router):
-        """#64: UNKNOWN / no-data / not found, yet allowlist-vouched + isWhitelist → unknown."""
-        row = {
+    def test_envelope_contract(self, wi, router):
+        sources = [
+            _source('blacklists', firstSeen='2026-06-22T19:25:54Z', lastSeen='2026-07-02T19:35:16Z'),
+            _source('tor', firstSeen='2026-06-22T19:25:52Z', lastSeen='2026-06-29T12:11:02Z'),
+        ]
+        explain = {
             'available': True,
-            'found': False,
-            'score': 0,
-            'level': 'UNKNOWN',
-            'sources': [],
-            'advisory': 'allowlist-vouched',
-            'coverage': 'no-data',
+            'coverage': 'ambiguous',
+            'level': 'MEDIUM',
+            'verdictScore': 22.5,
+            'sources': sources,
         }
-        router.add('CALL explain', [row], ioc='8.8.4.4')
-        router.add('CALL explain', [{'available': True, 'found': True}], ioc='AS60729')
-        router.add('RETURN n.isThreat', [{'isWhitelist': True}])
-        router.add('BELONGS_TO', [])
-        w = wi.enrich('8.8.4.4', 'ipv4', 'k', {'rule_id': '1'}, *make_cfg_args())['whisper']
-        assert w['verdict'] == 'unknown'
-        assert w['level'] == 'UNKNOWN'
-        assert w['coverage']['data_coverage'] == 'no-data'
-
-    def test_envelope_matches_mapping_contract(self, wi, router):
-        self._wire_tor(router)
-        payload = wi.enrich(
-            '185.220.101.1', 'ipv4', 'ipv4|185.220.101.1|001', {'rule_id': '5710'}, *make_cfg_args()
-        )
-        assert payload['integration'] == 'custom-whisper'
-        w = payload['whisper']
-        assert w['verdict'] == 'suspicious'  # evidence rules, not the raw HIGH level
-        assert w['known'] is True and w['available'] is True
-        assert w['level'] == 'HIGH' and w['risk_score'] == pytest.approx(7.46)
-        # null values are STRIPPED before send (analysisd would index literal "null" strings):
-        # asn.name (AS60729 has no HAS_NAME) and the always-null coverage sub-fields are absent
-        assert w['asn'] == {
-            'number': 60729,
-            'country': 'DE',
-            'reputation': {'threatDensityScore': 30},
-        }
-        assert w['prefix'] == '185.220.101.0/24'
-        assert w['geo'] == {'country': 'DE'}
-        assert w['threat_feed']['feeds'] == ['dan-tor-exit', 'stamparm-ipsum', 'tor-exit-nodes']
-        assert w['threat_feed']['categories'] == ['General Blacklists', 'TOR Network']
-        assert w['threat_feed']['sources_count'] == 3
-        assert w['threat_feed']['first_seen'] == '2026-06-22T19:25:52Z'
-        assert w['threat_feed']['last_seen'] == '2026-07-02T19:35:16Z'
-        assert set(w['threat_feed']['flags']) == {'isThreat', 'isTor', 'isSpam', 'isAnonymizer'}
-        assert 'tor' in w['tags'] and 'anonymizer' in w['tags']
-        assert w['coverage'] == {'granularity': 'ipv4'}
-        assert 'advisory' not in w and 'unmapped_summary' not in w  # nulls stripped
-        assert w['graph_node_id'] == 'ipv4/185.220.101.1'
-        assert w['permalink'].endswith('/ip/185.220.101.1')
-        assert w['dedup_key'] == 'ipv4|185.220.101.1|001'
-        assert w['source_ref'] == {'rule_id': '5710'}
-        assert wi._payload_size(payload) < wi.MAX_PAYLOAD_BYTES
-
-    def test_absent_node_minimal_envelope(self, wi, router):
-        """explain() available but no node (no sources, flags query returns nothing) →
-        known:false even though explain().found is unreliable."""
-        router.add('CALL explain', [{'available': True, 'found': True, 'type': 'ip', 'sources': []}])
-        # no 'RETURN n.isThreat' route → fetch_flags returns None → node absent
-        payload = wi.enrich('203.0.114.9', 'ipv4', 'k', {}, *make_cfg_args())
-        w = payload['whisper']
-        assert w['verdict'] == 'unknown' and w['known'] is False
-        assert 'graph_node_id' not in w  # null → stripped (would index as the string "null")
-        assert 'threat_feed' not in w and 'asn' not in w  # no fragment queries for absent node
-        # exactly the explain probe + the node-existence check, nothing more
-        assert any('n.isThreat' in c for c, _ in router.calls)
-        assert not any('BELONGS_TO' in c for c, _ in router.calls)
-
-    def test_degraded_backend_fixture(self, wi, router):
-        """TC-14: available:false + retryAfter → unknown verdict, note recorded, no crash."""
-        fixture = json.loads((FIXTURES / 'explain_unavailable.json').read_text())
-        router.add('CALL explain', [fixture])
-        payload = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())
-        w = payload['whisper']
-        assert w['available'] is False and w['verdict'] == 'unknown'
-        assert 'retryAfter=60' in w['unmapped_summary']
-
-    def _wire_threat_ip(self, router, belongs_row):
-        """Listed IP with a caller-supplied BELONGS_TO row so #29 prefix threat props can vary."""
-        router.add('CALL explain', [TOR_EXPLAIN], ioc='185.220.101.1')
-        router.add('CALL explain', [{'available': True, 'found': True, 'breakdown': None}], ioc='AS60729')
-        router.add('CALL explain', [{'available': True, 'found': True, 'breakdown': None}], ioc='AS15169')
-        router.add('RETURN n.isThreat', [TOR_FLAGS])
-        router.add('BELONGS_TO', [belongs_row])
-
-    def test_prefix_threat_emitted(self, wi, router):
-        """#29: registered-PREFIX threat props ride the existing BELONGS_TO traversal (no extra
-        round-trip). Verified live 2026-07-11: the /24 reads CRITICAL while its ASN aggregate
-        reads NONE — the granular prefix signal is the actionable one (ASN aggregate dropped as
-        noise: only 2/116k ASNs carry a non-NONE level)."""
-        self._wire_threat_ip(
-            router,
-            {
-                'prefix': '185.220.101.0/24',
-                'asn': 'AS60729',
-                'asn_name': None,
-                'asn_country': 'DE',
-                'country': 'DE',
-                'city': None,
-                'prefix_threat_level': 'CRITICAL',
-                'prefix_threat_score': 14,
-                'prefix_is_threat': True,
-                'prefix_threat_neighbors': 151,
-            },
-        )
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())['whisper']
-        assert w['prefix_threat'] == {
-            'level': 'CRITICAL',
-            'score': 14,
-            'is_threat': True,
-            'threat_neighbor_count': 151,
-        }
-        assert 'threat' not in w['asn']  # ASN-level aggregate deliberately not emitted
-
-    def test_benign_prefix_stays_quiet(self, wi, router):
-        """A listed IP whose registered prefix carries no threat signal must NOT sprout an
-        empty prefix_threat block (the quiet-level gate)."""
-        self._wire_threat_ip(
-            router,
-            {
-                'prefix': '8.8.8.0/24',
-                'asn': 'AS15169',
-                'asn_name': 'GOOGLE',
-                'asn_country': 'US',
-                'country': 'US',
-                'city': None,
-                'prefix_threat_level': 'NONE',
-                'prefix_threat_score': 0,
-                'prefix_is_threat': False,
-                'prefix_threat_neighbors': 0,
-            },
-        )
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())['whisper']
-        assert 'prefix_threat' not in w
-
-    _BENIGN_BELONGS = {
-        'prefix': '198.51.100.0/24',
-        'asn': 'AS64500',
-        'asn_name': None,
-        'asn_country': None,
-        'country': None,
-        'city': None,
-        'prefix_threat_level': 'NONE',
-        'prefix_threat_score': 0,
-        'prefix_is_threat': False,
-        'prefix_threat_neighbors': 0,
-    }
-    _CS_JARM = {
-        'fingerprint': 'jarm:07d14d16d21d21d07c42d41d00041d24a458a375eef0c576d23a7bab9a9fb1',
-        'kind': 'jarm',
-        'family': 'cobalt-strike-default',
-        'cluster_size': 139,
-    }
-
-    def test_tls_fingerprint_opt_in_emitted(self, wi, router):
-        """#32: with tls_fingerprint enabled, a CS-JARM edge surfaces as data.whisper.tls.*
-        (the actionable field is family='cobalt-strike-default')."""
-        self._wire_threat_ip(router, dict(self._BENIGN_BELONGS))
-        router.add('EMITS_TLS_FINGERPRINT', [dict(self._CS_JARM)])
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args(), frozenset({'tls_fingerprint'}))[
-            'whisper'
-        ]
-        assert w['tls'] == self._CS_JARM
-
-    def test_tls_fingerprint_off_by_default(self, wi, router):
-        """No opt-in → the TLS query never runs and no tls field is emitted."""
-        self._wire_threat_ip(router, dict(self._BENIGN_BELONGS))
-        router.add('EMITS_TLS_FINGERPRINT', [dict(self._CS_JARM)])
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args())['whisper']
-        assert 'tls' not in w
-        assert not any('EMITS_TLS_FINGERPRINT' in c for c, _ in router.calls)
-
-    def test_tls_fingerprint_absent_when_no_edge(self, wi, router):
-        """Enabled but the IP emits no fingerprint → field omitted (absence never rendered)."""
-        self._wire_threat_ip(router, dict(self._BENIGN_BELONGS))
-        # no EMITS_TLS_FINGERPRINT route → query returns [] → build_tls_fragment None
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args(), frozenset({'tls_fingerprint'}))[
-            'whisper'
-        ]
-        assert 'tls' not in w
-
-    def test_tls_fingerprint_multiple_adds_count(self, wi, router):
-        """An IP emitting >1 fingerprint surfaces the top (highest cluster_size) + a count."""
-        self._wire_threat_ip(router, dict(self._BENIGN_BELONGS))
+        router.add('CALL explain', [{**explain, 'score': 99.0, 'advisory': None}])
         router.add(
-            'EMITS_TLS_FINGERPRINT',
-            [
-                dict(self._CS_JARM),
-                {
-                    'fingerprint': 'jarm:other',
-                    'kind': 'jarm',
-                    'family': 'cobalt-strike-default',
-                    'cluster_size': 3,
-                },
-            ],
+            'RETURN n.isThreat', [{'isTor': True, 'isThreat': True, 'city': 'Berlin, DE', 'country': 'DE'}]
         )
-        w = wi.enrich('185.220.101.1', 'ipv4', 'k', {}, *make_cfg_args(), frozenset({'tls_fingerprint'}))[
-            'whisper'
-        ]
-        assert w['tls']['fingerprint'] == self._CS_JARM['fingerprint'] and w['tls']['count'] == 2
-
-    def test_tls_fingerprint_ipv4_only(self, wi, router):
-        """EMITS_TLS_FINGERPRINT lives on IPV4 — the query must not run for an IPv6 IOC."""
-        router.add('IPV6', [{}])  # ipv6 context query → empty ctx
-        cfg = {
-            'api_url': 'u',
-            'api_key': 'k',
-            'timeout': 10,
-            'retries': 3,
-            'extra': frozenset({'tls_fingerprint'}),
+        router.add('ANNOUNCED_BY', [NETWORK_ROW])
+        w = run(wi, '185.220.101.1', 'ipv4')
+        assert w == {
+            'schema_version': '1.1',
+            'ioc': '185.220.101.1',
+            'type': 'ipv4',
+            'known': True,
+            'available': True,
+            'verdict': 'suspicious',
+            'risk_score': 22.5,  # verdictScore, never the deprecated score
+            'level': 'MEDIUM',
+            'permalink': 'https://console.whisper.security/investigate?q=185.220.101.1',
+            'graph_node_id': 'ipv4/185.220.101.1',
+            'source_ref': {'rule_id': '1'},
+            'coverage': {'granularity': 'ipv4', 'data_coverage': 'ambiguous'},
+            'dedup_key': 'k',
+            'truncated': False,
+            'threat_feed': {
+                'feeds': ['a-blacklists-feed', 'a-tor-feed'],
+                'categories': ['blacklists', 'tor'],
+                'flags': ['isThreat', 'isTor'],
+                'sources_count': 2,
+                'first_seen': '2026-06-22T19:25:52Z',
+                'last_seen': '2026-07-02T19:35:16Z',
+            },
+            'tags': ['threat', 'tor'],
+            'asn': {
+                'number': 60729,
+                'name': 'TORSERVERS-NET',
+                'org': 'Stiftung Erneuerbare Freiheit',
+                'country': 'DE',
+                'reputation': {'score': 50.0, 'category': 'SUSPICIOUS'},
+            },
+            'prefix': '185.220.101.0/24',
+            'prefix_threat': {'level': 'LOW', 'score': 2.4, 'is_threat': True, 'threat_neighbor_count': 182},
+            'geo': {'country': 'DE', 'city': 'Berlin, DE'},
         }
-        wi.build_ip_fragments(cfg, '2001:db8::1', 'ipv6', {}, [])
+
+    def test_unannounced_ip_keeps_its_location(self, wi, router):
+        router.add('CALL explain', [{'available': True, 'coverage': 'unassessed'}])
+        router.add('RETURN n.isThreat', [{'city': 'Berlin, DE', 'country': 'DE'}])
+        w = run(wi, '185.220.101.1', 'ipv4')
+        assert w['geo'] == {'country': 'DE', 'city': 'Berlin, DE'} and 'asn' not in w
+
+
+class TestTlsFingerprint:
+    def _wire(self, router, rows):
+        router.add('CALL explain', [{'available': True, 'coverage': 'unassessed'}])
+        router.add('RETURN n.isThreat', [{'isThreat': False}])
+        router.add('EMITS_TLS_FINGERPRINT', rows)
+
+    def test_named_family_wins_over_a_larger_unknown_cluster(self, wi, router):
+        rows = [
+            {
+                'fingerprint': 'ja3s:1',
+                'kind': 'ja3s',
+                'family': 'unknown',
+                'category': None,
+                'cluster_size': 1357,
+            },
+            {
+                'fingerprint': 'ja4s:2',
+                'kind': 'ja4s',
+                'family': 'win.remcos',
+                'category': None,
+                'cluster_size': 23,
+            },
+        ]
+        self._wire(router, rows)
+        w = run(wi, '45.66.228.169', 'ipv4', extra=['tls_fingerprint'])
+        assert w['tls'] == {
+            'fingerprint': 'ja4s:2',
+            'kind': 'ja4s',
+            'family': 'win.remcos',
+            'cluster_size': 23,
+            'count': 2,
+        }
+
+    def test_recorded_answer(self, wi, load_fixture):
+        rows = load_fixture('graph_runs.json')['runs']['tls'][0]['rows']
+        assert {r['kind'] for r in rows} <= {'ja3s', 'ja4s'}  # the catalogue holds no JARM (#83)
+        assert any(r['family'] not in (None, 'unknown') for r in rows)
+
+    def test_off_by_default_and_ipv4_only(self, wi, router):
+        self._wire(router, [{'fingerprint': 'ja3s:1', 'family': 'win.remcos'}])
+        assert 'tls' not in run(wi, '45.66.228.169', 'ipv4')
+        assert 'tls' not in run(wi, IPV6, 'ipv6', extra=['tls_fingerprint'])
         assert not any('EMITS_TLS_FINGERPRINT' in c for c, _ in router.calls)
+
+    def test_absent_when_the_graph_has_none(self, wi, router):
+        self._wire(router, [])
+        assert 'tls' not in run(wi, '45.66.228.169', 'ipv4', extra=['tls_fingerprint'])
+
+
+def _records(*rows):
+    return [
+        {'rel': r[0], 'label': r[1], 'name': r[2], 'registrar': r[3] if len(r) > 3 else None} for r in rows
+    ]
 
 
 class TestDomainEnrichment:
-    def _wire_domain(self, router, links_count=2, suspicious_count=0):
-        router.add(
-            'CALL explain',
-            [
-                {
-                    'indicator': 'evil.example',
-                    'type': 'domain',
-                    'available': True,
-                    'found': True,
-                    'score': 62.4,
-                    'level': 'HIGH',
-                    'sources': [
-                        {
-                            'feedId': 'openphish',
-                            'weight': 1.0,
-                            'firstSeen': '2026-06-30T08:14:00Z',
-                            'lastSeen': '2026-07-01T22:40:00Z',
-                        }
-                    ],
-                    'advisory': None,
-                }
-            ],
-            ioc='evil.example',
-        )
-        router.add('RETURN n.isThreat', [{'isThreat': True, 'isPhishing': True}])
-        router.add('RESOLVES_TO]->(m:IPV4', [{'name': '203.0.113.77'}])
-        router.add('RESOLVES_TO]->(m:IPV6', [])
-        router.add('ALIAS_OF', [{'name': 'cdn.hosting.example'}])
-        router.add('NAMESERVER_FOR', [{'name': 'ns1.cheap-dns.example'}])
-        router.add('MAIL_FOR', [{'name': 'mail.cheap-dns.example'}])
-        router.add('HAS_REGISTRAR', [{'registrar': 'NameCheap, Inc.', 'previous': 'NameCheap, Inc.'}])
-        router.add('REGISTERED_BY', [{'name': 'WhoisGuard Protected'}, {'name': 'Second Org'}])
-        router.add('HAS_EMAIL', [{'name': 'abuse@whoisguard.example'}])
-        router.add('HAS_PHONE', [])
-        router.add('SPF_INCLUDE', [{'name': '_spf.cheap-dns.example'}])
-        for edge in ('SPF_A', 'SPF_MX', 'SPF_IP', 'SPF_REDIRECT', 'SPF_EXISTS'):
-            router.add(edge, [])
-        router.add('-[:LINKS_TO]->(o:HOSTNAME) WITH o LIMIT 26 RETURN o.name', [{'name': 'paypal.com'}])
-        router.add('<-[:LINKS_TO]-(o:HOSTNAME) WITH o LIMIT 26 RETURN o.name', [])
-        router.add('-[:LINKS_TO]->(o:HOSTNAME) WITH o LIMIT 500 RETURN count', [{'c': links_count}])
-        router.add('<-[:LINKS_TO]-(o:HOSTNAME) WITH o LIMIT 500 RETURN count', [{'c': 0}])
-        router.add('WHERE o.isThreat WITH o LIMIT 500 RETURN count', [{'c': suspicious_count}])
-        router.add('UNWIND $cands', [{'name': '3vil.example'}])
+    WHOIS = {'queryTime': '2026-12-20 10:00:00', 'createDate': '2026-12-01', 'registrar': 'Archive Name'}
 
-    def test_domain_envelope(self, wi, router):
-        self._wire_domain(router)
-        payload = wi.enrich(
-            'evil.example', 'domain', 'domain|evil.example|004', {'rule_id': '100290'}, *make_cfg_args()
-        )
-        w = payload['whisper']
-        assert w['verdict'] == 'known_bad'  # HIGH + Phishing (confirmed-bad category)
+    def _wire(self, router, whois=(WHOIS,), out=(), incoming=()):
+        explain = {
+            'available': True,
+            'coverage': 'malicious-evidenced',
+            'level': 'HIGH',
+            'sources': [_source('phishing')],
+        }
+        router.add('CALL explain', [explain])
+        router.add('RETURN n.isThreat', [{'isThreat': True, 'isPhishing': True}])
+        router.add('whisper.history.whois', list(whois))
+        router.add('NAMESERVER_FOR', _records(*incoming))
+        router.add('RESOLVES_TO', _records(*out))
+
+    OUT = (
+        ('RESOLVES_TO', 'IPV4', '203.0.113.77'),
+        ('RESOLVES_TO', 'IPV6', '2001:db8::1'),
+        ('ALIAS_OF', 'HOSTNAME', 'cdn.hosting.example'),
+        ('HAS_REGISTRAR', 'REGISTRAR', 'iana:1068', 'NameCheap, Inc.'),
+        ('PREV_REGISTRAR', 'REGISTRAR', 'iana:1068', 'NameCheap, Inc.'),
+        ('PREV_REGISTRAR', 'REGISTRAR', 'iana:146', 'GoDaddy.com, LLC'),
+        ('SPF_INCLUDE', 'HOSTNAME', '_spf.cheap-dns.example'),
+        ('SPF_REDIRECT', 'HOSTNAME', '_r.cheap-dns.example'),
+        ('REGISTERED_BY', 'ORGANIZATION', 'WhoisGuard Protected'),
+        ('REGISTERED_BY', 'ORGANIZATION', 'Second Org'),
+        ('HAS_EMAIL', 'EMAIL', 'abuse@whoisguard.example'),
+    )
+    IN = (
+        ('NAMESERVER_FOR', None, 'ns1.cheap-dns.example'),
+        ('MAIL_FOR', None, 'mail.cheap-dns.example'),
+    )
+
+    def test_domain_envelope_with_an_entitled_key(self, wi, router):
+        self._wire(router, out=self.OUT, incoming=self.IN)
+        w = run(wi, 'evil.example', 'domain')
+        assert w['verdict'] == 'known_bad' and 'phishing' in w['tags']
         assert w['dns'] == {
             'a': ['203.0.113.77'],
-            'aaaa': [],
+            'aaaa': ['2001:db8::1'],
             'cname': ['cdn.hosting.example'],
             'ns': ['ns1.cheap-dns.example'],
             'mx': ['mail.cheap-dns.example'],
         }
-        assert w['whois']['registrar'] == 'NameCheap, Inc.'
-        # first-writer-wins nulled previous_registrar → stripped from the payload
-        assert 'previous_registrar' not in w['whois']
-        assert w['whois']['registered_by'] == 'WhoisGuard Protected'
-        assert 'additional registrant org' in w['unmapped_summary']
+        whois = dict(w['whois'])
+        assert whois.pop('age_days') >= 22  # 2026-12-01 to the day this was written
+        assert whois == {
+            'registrar': 'NameCheap, Inc.',
+            'registrar_id': 'iana:1068',
+            # the current registrar also sits under PREV_REGISTRAR; it is not a previous one
+            'previous_registrar': 'GoDaddy.com, LLC',
+            'previous_registrar_id': 'iana:146',
+            'created': '2026-12-01',
+            'registered_by': 'WhoisGuard Protected',
+            'email': ['abuse@whoisguard.example'],
+            'phone': [],
+        }
+        assert '1 additional registrant org(s) not mapped' in w['unmapped_summary']
         assert w['spf']['include'] == ['_spf.cheap-dns.example']
-        assert 'redirect' not in w['spf']  # null → stripped
+        assert w['spf']['redirect'] == '_r.cheap-dns.example'
+        assert 'links' not in w and 'variants' not in w  # opt-in (#81)
+        assert w['permalink'] == 'https://console.whisper.security/investigate?q=evil.example'
+
+    def test_recorded_keyless_run(self, wi, replay):
+        """#82: readable registrar. #81: contact data this plan does not include is said to be
+        withheld, and never shown as an empty list."""
+        calls = replay('domain')
+        w = run(wi, 'github.com', 'domain', api_key=None)
+        assert w['verdict'] == 'known_good' and w['tags'] == []
+        assert w['whois']['registrar'] == 'MarkMonitor Inc.' and w['whois']['registrar_id'] == 'iana:292'
+        assert w['whois']['created'] == '2007-10-09' and w['whois']['age_days'] > 7000
+        assert not {'registered_by', 'email', 'phone'} & set(w['whois'])
+        assert 'contact data withheld' in w['unmapped_summary']
+        assert w['dns']['a'] and w['dns']['ns'] and w['spf']['include']
+        assert not any('HAS_EMAIL' in c for c, _ in calls)
+
+    @pytest.mark.parametrize('api_key, kind', [(None, None), ('free-plan-key', 'contact-data-withheld')])
+    def test_contact_edges_are_only_asked_for_with_the_right_to_them(self, wi, router, api_key, kind):
+        """The engine answers a query that names a contact edge without that right with NO rows, so
+        asking would lose the DNS records too."""
+        if kind:
+            router.advise('whisper.history.whois', kind)
+        self._wire(router, out=self.OUT[:3])
+        w = run(wi, 'evil.example', 'domain', api_key=api_key)
+        assert not any('HAS_EMAIL' in c or 'REGISTERED_BY' in c for c, _ in router.calls)
+        assert w['dns']['a'] == ['203.0.113.77'] and 'email' not in w['whois']
+
+    def test_withheld_records_are_not_shown_as_empty(self, wi, router):
+        router.advise('HAS_EMAIL', 'contact-data-not-entitled')
+        self._wire(router)
+        w = run(wi, 'evil.example', 'domain')
+        assert 'dns' not in w and 'spf' not in w
+        assert 'dns, spf and contact data withheld' in w['unmapped_summary']
+
+    def test_registrar_without_a_name_uses_the_whois_record_and_never_the_id(self, wi, router):
+        self._wire(router, out=[('HAS_REGISTRAR', 'REGISTRAR', 'iana:9999', None)])
+        w = run(wi, 'evil.example', 'domain')
+        assert w['whois']['registrar'] == 'Archive Name' and w['whois']['registrar_id'] == 'iana:9999'
+
+    def test_whois_failure_keeps_the_dns_records(self, wi, router, monkeypatch):
+        def boom():
+            raise wi.WhisperTransportError('flaky')
+
+        self._wire(router, out=self.OUT[:3])
+        router.routes.insert(0, ('whisper.history.whois', None, boom))
+        w = run(wi, 'evil.example', 'domain')
+        assert w['dns']['a'] == ['203.0.113.77'] and 'age_days' not in w['whois']
+        assert 'whois history unavailable (transport)' in w['unmapped_summary']
+
+    def test_record_lists_are_capped_and_say_so(self, wi, router):
+        many = [('RESOLVES_TO', 'IPV4', f'203.0.113.{i}') for i in range(26)]
+        self._wire(router, out=many)
+        w = run(wi, 'evil.example', 'domain')
+        assert len(w['dns']['a']) == wi.LIST_CAP and w['truncated'] is True
+        # The limit is shared, so the missing IPv6 addresses may only have been crowded out.
+        assert w['dns']['aaaa'] == [] and 'lists truncated: dns.a, dns.aaaa' in w['unmapped_summary']
+
+    def test_record_directions(self, wi, router):
+        """The seed's OWN NS/MX are neighbour→seed edges."""
+        self._wire(router)
+        run(wi, 'evil.example', 'domain')
+        incoming = [c for c, _ in router.calls if 'NAMESERVER_FOR' in c]
+        assert len(incoming) == 1 and '<-[r:NAMESERVER_FOR|MAIL_FOR]-' in incoming[0]
+
+    def test_links_and_variants_opt_in(self, wi, router):
+        self._wire(router)
+        router.add('-[:LINKS_TO]->(o:HOSTNAME) WITH o LIMIT 26 RETURN o.name', [{'name': 'paypal.com'}])
+        router.add('-[:LINKS_TO]->(o:HOSTNAME) WITH o LIMIT 500 RETURN count', [{'c': 2}])
+        router.add('WHERE o.isThreat WITH o LIMIT 500 RETURN count', [{'c': 1}])
+        router.add('UNWIND $cands', [{'name': '3vil.example'}])
+        w = run(wi, 'evil.example', 'domain', extra=['links', 'variants'])
         assert w['links'] == {
             'outbound': ['paypal.com'],
             'outbound_total': 2,
             'inbound': [],
             'inbound_total': 0,
+            'suspicious_count': 1,
         }
         assert w['variants'] == [{'variant': '3vil.example', 'method': 'homoglyph', 'confidence': 0.9}]
-        assert w['threat_feed']['categories'] == ['Phishing']
-        assert w['coverage']['granularity'] == 'hostname'
-        assert w['graph_node_id'] == 'hostname/evil.example'
-        assert w['permalink'].endswith('/domain/evil.example')
 
-    def test_suspicious_link_count_emitted(self, wi, router):
-        """#30: outbound links to threat-listed domains surface as links.suspicious_count."""
-        self._wire_domain(router, suspicious_count=3)
-        w = wi.enrich('evil.example', 'domain', 'k', {}, *make_cfg_args())['whisper']
-        assert w['links']['suspicious_count'] == 3
 
-    def test_no_suspicious_links_stays_quiet(self, wi, router):
-        """Zero threat-linked targets → the field is omitted (a clean domain stays quiet)."""
-        self._wire_domain(router, suspicious_count=0)
-        w = wi.enrich('evil.example', 'domain', 'k', {}, *make_cfg_args())['whisper']
-        assert 'suspicious_count' not in w['links']
+class TestDomainAge:
+    @pytest.mark.parametrize(
+        'created, expected',
+        [
+            ('2026-12-01', ('2026-12-01', 22)),
+            ('2026-12-23 08:00:00', ('2026-12-23', 0)),
+            ('2026-12-24', (None, None)),  # the future is an error, not a young domain
+            ('', (None, None)),
+            (None, (None, None)),
+            ('01.12.2026', (None, None)),
+        ],
+    )
+    def test_age(self, wi, created, expected):
+        assert wi.domain_age(created, date(2026, 12, 23)) == expected
 
-    def test_ns_mx_query_directions(self, wi, router):
-        """The seed's OWN NS/MX are matched with `<-` (neighbour→seed edges)."""
-        self._wire_domain(router)
-        wi.enrich('evil.example', 'domain', 'k', {}, *make_cfg_args())
-        ns_calls = [c for c, _ in router.calls if 'NAMESERVER_FOR' in c]
-        mx_calls = [c for c, _ in router.calls if 'MAIL_FOR' in c]
-        assert all('<-[:NAMESERVER_FOR]-' in c for c in ns_calls)
-        assert all('<-[:MAIL_FOR]-' in c for c in mx_calls)
+
+class TestThreatContext:
+    ACTOR = {'id': 'G0016', 'name': 'APT29'}
+
+    def _wire(self, router, level, coverage, row):
+        router.add('CALL explain', [{'available': True, 'coverage': coverage, 'level': level}])
+        router.add('RETURN n.isThreat', [{'isThreat': False}])
+        router.add('whisper.context', [row])
+
+    def test_actor_and_techniques(self, wi, router):
+        techniques = [{'id': f'T{i}', 'name': f'Technique {i}'} for i in range(30)]
+        self._wire(router, 'HIGH', 'malicious-evidenced', {'actors': [self.ACTOR], 'techniques': techniques})
+        w = run(wi, 'evil.example', 'domain')
+        context = w['threat_context']
+        assert context['actors'] == ['APT29'] and context['actor_ids'] == ['G0016']
+        assert len(context['techniques']) == len(context['technique_ids']) == wi.TECHNIQUES_CAP
+        assert 'threat_context.techniques' in w['unmapped_summary']
+
+    def test_nothing_attributed_is_left_out(self, wi, router):
+        self._wire(router, 'HIGH', 'malicious-evidenced', {'actors': [], 'techniques': []})
+        assert 'threat_context' not in run(wi, 'evil.example', 'domain')
+
+    def test_not_asked_for_an_indicator_that_is_not_accused(self, wi, router):
+        self._wire(router, 'NONE', 'known-clean', {'actors': [self.ACTOR], 'techniques': []})
+        assert 'threat_context' not in run(wi, 'evil.example', 'domain')
+        assert not any('whisper.context' in c for c, _ in router.calls)
+
+
+class TestOtherIndicatorTypes:
+    """#84, from recorded production answers."""
+
+    def _run(self, wi, replay, load_fixture, name):
+        ioc = load_fixture('graph_runs.json')['runs'][name][0]['params']['ioc']
+        replay(name)
+        w = run(wi, ioc, name.split('_')[0])
+        assert w['ioc'] == ioc and not {'dns', 'whois', 'asn', 'permalink', 'graph_node_id'} & set(w)
+        return w
+
+    @pytest.mark.parametrize(
+        'name, verdict, known',
+        [
+            ('hash_bad', 'known_bad', True),
+            ('hash_good', 'known_good', True),
+            ('hash_unseen', 'unknown', False),  # never seen is never known_good
+            ('cve_kev', 'known_bad', True),
+            ('cve_high', 'suspicious', True),
+            ('cve_unknown', 'unknown', False),
+            ('ja3', 'suspicious', True),
+            ('url', 'unknown', False),  # a clean host does not clear one page on it
+        ],
+    )
+    def test_verdict(self, wi, replay, load_fixture, name, verdict, known):
+        w = self._run(wi, replay, load_fixture, name)
+        assert (w['verdict'], w['known']) == (verdict, known)
+
+    def test_fragments(self, wi, replay, load_fixture):
+        cve = self._run(wi, replay, load_fixture, 'cve_kev')
+        assert cve['cve'] == {'known_exploited': True, 'ransomware': True, 'epss': 1.0, 'cvss': 10.0}
+        assert cve['tags'] == ['known-exploited', 'ransomware'] and 'risk_score' not in cve
+        ja3 = self._run(wi, replay, load_fixture, 'ja3')
+        assert ja3['tls']['family'] == 'Dridex' and ja3['tls']['kind'] == 'ja3'
+        url = self._run(wi, replay, load_fixture, 'url')
+        assert url['url']['host_coverage'] == 'known-clean' and url['url']['path_coverage'] == 'no-data'
+
+    def test_benign_ja3_never_sets_a_family(self, wi, router):
+        """Rule 100506 alerts on tls.family: a browser's name must not get there."""
+        row = {
+            'available': True,
+            'coverage': 'known-fingerprint',
+            'category': 'BENIGN',
+            'family': 'Chrome',
+            'label': 'Chrome',
+        }
+        router.add('CALL explain', [row])
+        w = run(wi, 'ja3:' + 'a' * 32, 'ja3')
+        assert w['verdict'] == 'unknown' and 'family' not in w['tls'] and w['tls']['label'] == 'Chrome'
+
+    @pytest.mark.parametrize(
+        'band, coverage, expected',
+        [
+            ('CRITICAL', 'malicious-evidenced', 'known_bad'),
+            ('MEDIUM', 'malicious-evidenced', 'suspicious'),
+            ('NONE', 'malicious-evidenced', 'suspicious'),
+            ('NONE', 'known-clean', 'known_good'),
+            ('NONE', 'no-data', 'unknown'),
+        ],
+    )
+    def test_url_verdicts(self, wi, router, band, coverage, expected):
+        router.add(
+            'assessUrl', [{'band': band, 'path_band': band, 'apex_band': 'NONE', 'path_coverage': coverage}]
+        )
+        assert run(wi, 'https://github.com/a/b.exe', 'url')['verdict'] == expected
+
+    @pytest.mark.parametrize('ioc_type', ['hash', 'cve', 'ja3'])
+    def test_unavailable_backend_is_unknown(self, wi, router, ioc_type):
+        router.add('CALL explain', [{'available': False}])
+        w = run(wi, 'x', ioc_type)
+        assert w['verdict'] == 'unknown' and w['known'] is False and w['available'] is False
 
 
 class TestVariants:

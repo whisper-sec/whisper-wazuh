@@ -92,7 +92,7 @@ dev-whisper-smoke: ## Inject 3 IOC scenarios and show the connector's log eviden
 	@echo "--- connector log evidence (integrations.log) ---"
 	@$(COMPOSE_BASE) exec -T wazuh.manager sh -c "grep 'whisper:' /var/ossec/logs/integrations.log 2>/dev/null | tail -12" \
 		|| echo "no whisper log lines yet — is the connector installed (make dev-whisper-install)?"
-	@echo "--- expected: invoke line for 185.220.101.1 (+auth error if the key is a placeholder);"
+	@echo "--- expected: invoke line for 185.220.101.1 (+auth error only if a wrong key is set);"
 	@echo "---           skip reason=non-global for 10.0.0.5 and 203.0.113.45"
 
 # The 5-minute demo (acceptance §7). Injects ONE IOC via the manager's analysisd queue and shows
@@ -100,13 +100,22 @@ dev-whisper-smoke: ## Inject 3 IOC scenarios and show the connector's log eviden
 # TEST-NET-3, which the connector's public-IP guard deliberately skips). Override with IOC=<value>.
 IOC ?= 185.220.101.1
 
+# IOC reaches the recipes through the environment (see `export IOC`), never as pasted text, and only
+# after this check: it can hold quotes or a command.
+define CHECK_IOC
+@LC_ALL=C; case "$$IOC" in ''|*[!0-9A-Fa-f.:]*) echo 'IOC must be an IP address' >&2; exit 2;; esac; \
+python3 -I -c 'import ipaddress, os; ipaddress.ip_address(os.environ["IOC"])' 2>/dev/null \
+	|| { echo 'IOC must be an IP address (checked with python3 on this host)' >&2; exit 2; }
+endef
+
 dev-demo-enrich: ## Inject one IOC (IOC=<value>, default a graph-listed Tor IP) and show the enrichment
+	$(CHECK_IOC)
 	@$(COMPOSE_BASE) exec -T wazuh.manager sh -c "grep -q 'integrator.debug' /var/ossec/etc/local_internal_options.conf 2>/dev/null || { echo 'integrator.debug=2' >> /var/ossec/etc/local_internal_options.conf; /var/ossec/bin/wazuh-control restart >/dev/null 2>&1; sleep 5; }"
-	@echo "--- injecting IOC=$(IOC) via the manager analysisd queue ---"
-	@$(COMPOSE_BASE) exec -T wazuh.manager /var/ossec/framework/python/bin/python3 -c "\
-	import socket,time; \
+	@echo "--- injecting IOC=$$IOC via the manager analysisd queue ---"
+	@$(COMPOSE_BASE) exec -T -e IOC wazuh.manager /var/ossec/framework/python/bin/python3 -c "\
+	import os,socket,time; \
 	s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); s.connect('/var/ossec/queue/sockets/queue'); \
-	s.send(('1:whisper-demo:'+time.strftime('%b %e %H:%M:%S')+' host sshd[9]: Failed password for invalid user demo from $(IOC) port 4444 ssh2').encode()); s.close()"
+	s.send(('1:whisper-demo:'+time.strftime('%b %e %H:%M:%S')+' host sshd[9]: Failed password for invalid user demo from '+os.environ['IOC']+' port 4444 ssh2').encode()); s.close()"
 	@sleep 8
 	@echo "--- connector log evidence (integrations.log) ---"
 	@$(COMPOSE_BASE) exec -T wazuh.manager sh -c "grep 'whisper:' /var/ossec/logs/integrations.log 2>/dev/null | tail -6" \
@@ -139,7 +148,7 @@ dev-logs-smoke: ## Run the log-source poller once and show the spool + decoded a
 		|| echo "no whisper_agent alerts yet — allow ~1 min for logcollector to tail the spool."
 
 # --- Wazuh 5.0 assessment stack (dev/wazuh-5-single-node/) -------------------------------
-# A separate, pinned 5.0 rc2 stack used to assess compatibility (docs/wazuh-5.md). It shares
+# A separate, pinned 5.0.0 stack used to assess compatibility (docs/wazuh-5.md). It shares
 # host ports with the 4.14.5 stack: run `make dev-down` first, never both at once.
 STACK5_DIR     := dev/wazuh-5-single-node
 COMPOSE5       := docker compose -f $(STACK5_DIR)/docker-compose.yml
@@ -148,45 +157,64 @@ COMPOSE5       := docker compose -f $(STACK5_DIR)/docker-compose.yml
 COMPOSE5_AGENT := $(COMPOSE5) -f $(STACK5_DIR)/docker-compose.agent.yml
 COMPOSE5_SPIKE := $(COMPOSE5_AGENT) -f $(STACK5_DIR)/docker-compose.spike.yml
 WHISPER_SRC5   := /tmp/whisper-src
-# Pre-release cert tool (Wazuh staging host). The SHA-256 is pinned beside the URL and checked
-# before anything runs; a new rc or GA needs a new, reviewed pin.
-WAZUH5_CERTS_TOOL_URL    := https://packages-staging.xdrsiem.wazuh.info/pre-release/5.x/installation-assistant/wazuh-certs-tool-5.0.0-rc2.sh
-WAZUH5_CERTS_TOOL_SHA256 := b75bc38b49ee81e266c3cd5928e45a30fa7cb70a133f7b368d16fbba50bec2f4
-WAZUH5_IMAGE   := wazuh/wazuh-manager:5.0.0-rc2
+# Wazuh's certificate tool. The SHA-256 is pinned beside the URL and checked before anything runs;
+# a new Wazuh release needs a new, reviewed pin.
+WAZUH5_CERTS_TOOL_URL    := https://packages.wazuh.com/production/5.x/installation-assistant/wazuh-certs-tool-5.0.0.sh
+WAZUH5_CERTS_TOOL_SHA256 := 087ad70b9a5e5801c9958e525f1a6b2b44b1f4d8b24ef291c4dc37426612de8a
+# Pinned by digest, because this image also verifies the checksum above: with a tag alone the check
+# would be only as strong as the tag.
+WAZUH5_IMAGE   := wazuh/wazuh-manager:5.0.0@sha256:ae653083a01e0cd7c442e21e903e1f55184a331ef9269ecbbafee8866ad4c171
 # The tool and the helpers run only in a throwaway container with no network, on every platform:
-# no sudo, nothing executes on the host. The checksum is verified first, inside the same container.
+# no root on the host, nothing executes there. The checksum is verified first, in the same container.
 RUN5_TOOL      := docker run --rm --network none --entrypoint bash -v "$$PWD":/work -w /work $(WAZUH5_IMAGE) -c
+# What an earlier run left. Exit 0: every file docker-compose.yml reads from ./config/ is there.
+# Exit 10: nothing was generated. Exit 11: something is missing, named on stderr. It runs in the
+# container because on Linux the generated files are readable by root only.
+CHECK5_GENERATED := \
+	if test ! -e config && test ! -e wazuh-ca && test ! -e wazuh-certificates; then exit 10; fi; \
+	files=$$(grep -oE "\./config/[^: ]+" docker-compose.yml | cut -c3- | sort -u); \
+	test -n "$$files" || { echo "no ./config/ file found in docker-compose.yml" >&2; exit 12; }; \
+	rc=0; \
+	for f in $$files; do \
+		if ! test -f "$$f" || ! test -s "$$f"; then echo "missing: $(STACK5_DIR)/$$f" >&2; rc=11; fi; \
+	done; \
+	exit $$rc
 
-dev5-certs: ## 5.0 rc2: fetch the SHA-pinned cert tool, issue certs and credentials in a throwaway container (gitignored)
-	@if test -f $(STACK5_DIR)/config/root-ca/certs/root-ca.pem || test -d $(STACK5_DIR)/wazuh-certificates; then \
-		echo "5.0 certs already present (delete config/ wazuh-ca/ wazuh-certificates/ in $(STACK5_DIR) to regenerate)"; \
-	else \
-		set -e; cd $(STACK5_DIR); \
-		curl -fsS -o wazuh-certs-tool.sh $(WAZUH5_CERTS_TOOL_URL); \
-		cp certs-config.yml config.yml; \
-		$(RUN5_TOOL) 'echo "$(WAZUH5_CERTS_TOOL_SHA256)  wazuh-certs-tool.sh" | sha256sum -c - && bash tools/utils/deployment/certificates-conf.sh --cert --copy --priv'; \
-		$(RUN5_TOOL) 'bash tools/utils/deployment/credentials-conf.sh'; \
-	fi
+dev5-certs: ## 5.0: fetch the SHA-pinned cert tool, issue certs and credentials in a throwaway container (gitignored)
+	@set -e; cd $(STACK5_DIR); \
+	state=0; $(RUN5_TOOL) '$(CHECK5_GENERATED)' || state=$$?; \
+	case $$state in \
+		0) echo "5.0 certs already present (delete config/ wazuh-ca/ wazuh-certificates/ in $(STACK5_DIR) to regenerate)"; exit 0;; \
+		10) ;; \
+		11) echo "5.0 certs are incomplete: the files named above are missing." >&2; \
+			echo "Run 'make dev5-reset', delete config/ wazuh-ca/ wazuh-certificates/ in $(STACK5_DIR), then run 'make dev5-certs' again." >&2; \
+			exit 1;; \
+		*) echo "could not check the generated files (exit $$state)" >&2; exit 1;; \
+	esac; \
+	curl -fsS -o wazuh-certs-tool.sh $(WAZUH5_CERTS_TOOL_URL); \
+	cp certs-config.yml config.yml; \
+	$(RUN5_TOOL) 'echo "$(WAZUH5_CERTS_TOOL_SHA256)  wazuh-certs-tool.sh" | sha256sum -c - && bash tools/utils/deployment/certificates-conf.sh --cert --copy --priv'; \
+	$(RUN5_TOOL) 'bash tools/utils/deployment/credentials-conf.sh'
 
-dev5-up: ## 5.0 rc2: start the stack (stop the 4.14.5 stack first)
+dev5-up: ## 5.0: start the stack (stop the 4.14.5 stack first)
 	$(COMPOSE5) up -d
 
-dev5-down: ## 5.0 rc2: stop the stack, agent and enricher included (keep data volumes)
+dev5-down: ## 5.0: stop the stack, agent and enricher included (keep data volumes)
 	$(COMPOSE5_SPIKE) --profile setup down
 
-dev5-reset: ## 5.0 rc2: stop the stack, agent and enricher included, and delete their data volumes
+dev5-reset: ## 5.0: stop the stack, agent and enricher included, and delete their data volumes
 	$(COMPOSE5_SPIKE) --profile setup down -v
 
-dev5-ps: ## 5.0 rc2: show stack status
+dev5-ps: ## 5.0: show stack status
 	$(COMPOSE5) ps
 
-dev5-whisper-install: ## 5.0 rc2: run the unchanged install.sh against the manager (expected to fail, see docs/wazuh-5.md)
+dev5-whisper-install: ## 5.0: run the unchanged install.sh against the manager (expected to fail, see docs/wazuh-5.md)
 	$(COMPOSE5) exec -T wazuh.manager mkdir -p $(WHISPER_SRC5)
 	docker cp integrations/whisper/. $$($(COMPOSE5) ps -q wazuh.manager):$(WHISPER_SRC5)/
 	$(COMPOSE5) exec -T wazuh.manager sh $(WHISPER_SRC5)/install.sh --dev --group sshd
 
 # --- Wazuh 5.0 option (b) spike (issue #67; docs/wazuh-5.md, dev/README.md) ---------------
-# An rc2 agent produces a finding, and a poller on the indexer API enriches it without the
+# A 5.0.0 agent produces a finding, and a poller on the indexer API enriches it without the
 # <integration> hook. Dev-only: nothing here ships. The enrollment token is a credential: it is
 # minted on the manager API and passed to `docker compose up` through the environment of that one
 # recipe shell, never echoed, put on a command line or written to the repo (Docker keeps it in the
@@ -199,7 +227,7 @@ S5_CREDS       := $(STACK5_DIR)/config/credentials
 S5_API         := https://wazuh.manager:55000
 S5_CURL        := curl -sS --resolve wazuh.manager:55000:127.0.0.1 --cacert $(S5_CA)
 
-dev5-agent-up: ## 5.0 rc2: mint an enrollment token on the manager API and start the enrolled agent
+dev5-agent-up: ## 5.0: mint an enrollment token on the manager API and start the enrolled agent
 	@set -e; \
 	pw=$$(grep '^WAZUH_MANAGER_API_PASSWORD=' $(S5_CREDS)/manager.env | cut -d= -f2-); \
 	pwq=$$(printf '%s' "$$pw" | sed -e 's/[\\"]/\\&/g'); \
@@ -211,26 +239,35 @@ dev5-agent-up: ## 5.0 rc2: mint an enrollment token on the manager API and start
 	WAZUH_ENROLLMENT_TOKEN="$$tok" $(COMPOSE5_AGENT) up -d wazuh.agent; \
 	echo "agent started; the enrollment token went through the environment only"
 
-dev5-agent-down: ## 5.0 rc2: remove the agent container (its identity volume stays; dev5-reset deletes it)
+dev5-agent-down: ## 5.0: remove the agent container (its identity volume stays; dev5-reset deletes it)
 	$(COMPOSE5_AGENT) rm -sf wazuh.agent
 
+# IOC and FINDING reach the recipes through the environment, never pasted into shell text, and the
+# whole value is checked before it is used.
 IOC ?= 185.220.101.1
-# A lone "Failed password" line is only an event on rc2; no stock rule turns it into a finding. The
-# stock rule "SSH connection closed before authentication" fires on a pre-auth close that names a peer.
-dev5-agent-demo: ## 5.0 rc2: append an sshd pre-auth close line for IOC (default 185.220.101.1) to the agent's tailed log
-	@printf '%s' '$(IOC)' | grep -Eq '^[0-9A-Fa-f.:]+$$' || { echo 'IOC must be an IP address'; exit 1; }
-	@$(COMPOSE5_AGENT) exec -T wazuh.agent sh -c \
-		'echo "$$(date "+%b %e %H:%M:%S") whisper-spike-agent sshd[1235]: Connection closed by invalid user admin $(IOC) port 4444 [preauth]" >> /var/ossec/logs/active-responses.log'
-	@echo "Appended an sshd pre-auth close from $(IOC). The finding reaches wazuh-findings-v5-* after the detector runs (about 2 minutes)."
+FINDING ?=
+export IOC FINDING
+# The stock rule "SSH connection closed before authentication" turns a pre-auth close that names a
+# peer into a finding.
+# Both IOC checks are needed: the character filter alone accepts "abc", and Python alone accepts any
+# text after the "%" of an IPv6 zone.
+dev5-agent-demo: ## 5.0: append an sshd pre-auth close line for IOC (default 185.220.101.1) to the agent's tailed log
+	$(CHECK_IOC)
+	@$(COMPOSE5_AGENT) exec -T -e IOC wazuh.agent sh -c \
+		'echo "$$(date "+%b %e %H:%M:%S") whisper-spike-agent sshd[1235]: Connection closed by invalid user admin $$IOC port 4444 [preauth]" >> /var/ossec/logs/active-responses.log'
+	@echo "Appended an sshd pre-auth close from $$IOC. The finding reaches wazuh-findings-v5-* after the detector runs (about 2 minutes)."
 
-dev5-spike-setup: ## 5.0 rc2 spike: create the enrichment template, index, least-privilege role and user (admin credential)
+dev5-spike-setup: ## 5.0 spike: create the enrichment template, index, least-privilege role and user (admin credential)
 	mkdir -p $(STACK5_DIR)/config/whisper-enricher
 	$(COMPOSE5_SPIKE) run --rm whisper.enricher-setup
 
-dev5-spike-up: ## 5.0 rc2 spike: start the finding enricher (polls wazuh-findings-v5-*, no <integration> hook)
+dev5-spike-up: ## 5.0 spike: start the finding enricher (polls wazuh-findings-v5-*, no <integration> hook)
 	$(COMPOSE5_SPIKE) up -d whisper.enricher
 
-FINDING ?=
-dev5-spike-query: ## 5.0 rc2 spike: print the enrichment stored for a finding (make dev5-spike-query FINDING=<_id>)
-	@test -n "$(FINDING)" || { echo "usage: make dev5-spike-query FINDING=<finding _id>"; exit 2; }
-	@$(COMPOSE5_SPIKE) run --rm --no-deps whisper.enricher query "$(FINDING)"
+# `--` because a generated _id may start with a dash.
+dev5-spike-query: ## 5.0 spike: print the enrichment stored for a finding (make dev5-spike-query FINDING=<_id>)
+	@LC_ALL=C; case "$$FINDING" in \
+		'') echo 'usage: make dev5-spike-query FINDING=<finding _id>' >&2; exit 2;; \
+		*[!A-Za-z0-9_-]*) echo 'FINDING must be a finding _id: only A-Z a-z 0-9 _ and -' >&2; exit 2;; \
+	esac
+	@$(COMPOSE5_SPIKE) run --rm --no-deps whisper.enricher query -- "$$FINDING"

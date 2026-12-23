@@ -39,7 +39,12 @@ class TestTemplateFile:
         assert links['suspicious_count']['type'] == 'long'  # #30
         assert w['variants']['properties']['confidence']['type'] == 'float'
         rep = w['asn']['properties']['reputation']['properties']
-        assert all(rep[k]['type'] == 'float' for k in rep)
+        assert rep['score']['type'] == 'float'
+        whois = w['whois']['properties']
+        assert whois['created']['type'] == 'date' and whois['age_days']['type'] == 'long'
+        cve = w['cve']['properties']
+        assert cve['known_exploited']['type'] == cve['ransomware']['type'] == 'boolean'
+        assert cve['epss']['type'] == cve['cvss']['type'] == 'float'
         # #29 registered-prefix threat fields
         pt = w['prefix_threat']['properties']
         assert pt['score']['type'] == 'float' and pt['threat_neighbor_count']['type'] == 'long'
@@ -114,15 +119,13 @@ class TestStripNulls:
                     'found': True,
                     'sources': [],
                     'advisory': None,
-                    'score': None,
+                    'verdictScore': None,
                     'coverage': None,
                 }
             ],
         )
         router.add('RETURN n.isThreat', [{'isThreat': False, 'isTor': None}])
-        router.add(
-            'BELONGS_TO', [{'prefix': None, 'asn': None, 'asn_name': None, 'country': None, 'city': None}]
-        )
+        router.add('ANNOUNCED_BY', [{'prefix': None, 'asn': 'AS1', 'asn_name': None, 'asn_country': None}])
         payload = wi.enrich('8.8.4.4', 'ipv4', 'k', {'rule_id': '1'}, 'https://api', None, 10, 3)
 
         def assert_no_none(v, path='payload'):

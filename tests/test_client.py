@@ -6,6 +6,8 @@ connector and the whisper-investigate CLI share one implementation.
 """
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -45,13 +47,60 @@ class TestHttpClient:
         assert wc.execute_query('u', 'k', 'RETURN 1') == []
         assert sleeps == [3.0]  # under the cap → honoured as-is
 
-    def test_retry_after_is_capped_for_a_synchronous_callout(self, wc, monkeypatch):
+    def test_long_5xx_retry_after_is_capped_for_a_synchronous_callout(self, wc, monkeypatch):
         """A server asking for a 60s pause must not stall integratord for 60s: clamp to BACKOFF_CAP."""
         sleeps = []
         ok = json.dumps({'rows': []}).encode()
-        self._client(wc, monkeypatch, [(429, b'', {'retry-after': '60'}), (200, ok, {})], sleeps)
+        self._client(wc, monkeypatch, [(503, b'', {'retry-after': '60'}), (200, ok, {})], sleeps)
         assert wc.execute_query('u', 'k', 'RETURN 1') == []
         assert sleeps == [wc.BACKOFF_CAP] and wc.BACKOFF_CAP <= 5.0
+
+    def test_spent_quota_is_not_retried(self, wc, monkeypatch):
+        """#81: an hourly limit comes back in minutes. Sleeping and asking again cannot clear it."""
+        sleeps = []
+        body = json.dumps({'type': 'https://x/errors/query-quota-exceeded', 'detail': 'Hourly limit reached'})
+        self._client(wc, monkeypatch, [(429, body.encode(), {'retry-after': '1800'})], sleeps)
+        with pytest.raises(wc.WhisperRateLimitError) as err:
+            wc.execute_query('u', None, 'RETURN 1')
+        assert sleeps == []
+        assert err.value.log_class == 'rate-limit'
+        for part in (
+            'Hourly limit reached',
+            '1800s',
+            '100 queries an hour',
+            'console.whisper.security/api-keys',
+        ):
+            assert part in str(err.value)
+
+    @pytest.mark.parametrize('body', [b'', b'<html>', b'[1]', b'{"type": null}'])
+    def test_short_429_is_retried_then_named(self, wc, monkeypatch, body):
+        sleeps = []
+        self._client(wc, monkeypatch, [(429, body, {'retry-after': '1'})] * 3, sleeps)
+        with pytest.raises(wc.WhisperRateLimitError) as err:
+            wc.execute_query('u', 'the-key', 'RETURN 1', retries=2)
+        assert sleeps == [1.0, 1.0]
+        assert 'the-key' not in str(err.value) and 'without an API key' not in str(err.value)
+
+    def test_limit_is_named_when_there_is_no_time_to_wait(self, wc, monkeypatch):
+        self._client(wc, monkeypatch, [(429, b'', {'retry-after': '4'})], [])
+        with pytest.raises(wc.WhisperRateLimitError):
+            wc.execute_query('u', 'k', 'RETURN 1', deadline=wc.time.monotonic() + 3)
+
+    @pytest.mark.parametrize('value', ['inf', 'nan', '-inf', 'Wed, 21 Oct 2026 07:28:00 GMT', None])
+    def test_odd_retry_after_is_ignored(self, wc, value):
+        assert wc._retry_after_seconds({'retry-after': value}) is None
+
+    def test_advisories_are_handed_to_a_caller_that_asks(self, wc, monkeypatch):
+        body = json.dumps(
+            {'rows': [], 'advisories': [{'kind': 'contact-data-not-entitled'}, 'junk']}
+        ).encode()
+        self._client(wc, monkeypatch, [(200, body, {}), (200, body, {}), (200, b'{"rows": []}', {})])
+        got = []
+        assert wc.execute_query('u', 'k', 'RETURN 1', advisories=got) == []
+        assert got == [{'kind': 'contact-data-not-entitled'}]
+        assert wc.execute_query('u', 'k', 'RETURN 1') == []  # optional
+        wc.execute_query('u', 'k', 'RETURN 1', advisories=got)
+        assert len(got) == 1
 
     def test_deadline_already_passed_makes_no_request(self, wc, monkeypatch):
         calls = []
@@ -182,6 +231,56 @@ class TestHttpClient:
         monkeypatch.setattr(wc.time, 'sleep', lambda s: sleeps.append(s))
         wc.execute_query('u', 'k', 'RETURN 1')
         assert sleeps == [wc.BACKOFF_BASE]  # 0.5s, not 1.0s
+
+
+class TestKeyIsNeverRepeated:
+    """A key http.client cannot send used to end up in ossec.log: the ValueError quotes it, and
+    integratord logs the last line a failed integration prints."""
+
+    @pytest.mark.parametrize(
+        'text, key',
+        [
+            ('abc123\n', 'abc123'),
+            ('abc123\nnote: created for wazuh\n', 'abc123'),
+            ('\n  abc123  \r\nolder-key', 'abc123'),
+            ('REPLACE_WITH_YOUR_KEY\nabc123\n', 'abc123'),
+            ('REPLACE_WITH_YOUR_KEY\n', None),
+            ('\n \n', None),
+        ],
+    )
+    def test_one_line_is_the_key(self, wc, tmp_path, text, key):
+        text = text.replace('REPLACE_WITH_YOUR_KEY', wc.API_KEY_PLACEHOLDER)
+        (tmp_path / 'k').write_text(text)
+        assert wc.resolve_api_key('', {}, str(tmp_path / 'k')) == key
+        assert wc.resolve_api_key('', {'WHISPER_API_KEY': text}, str(tmp_path / 'none')) == key
+
+    @pytest.mark.parametrize('key', ['s3cret key', 's3cret\nkey', 's3cret\x00', 's3cretÿ', '\ufeffs3cret'])
+    def test_unusable_key_is_refused_without_quoting_it(self, wc, monkeypatch, key):
+        monkeypatch.setattr(wc, '_http_post', lambda *a, **k: pytest.fail('a request was made'))
+        with pytest.raises(wc.WhisperAuthError) as err:
+            wc.execute_query('u', key, 'RETURN 1')
+        assert 's3cret' not in str(err.value)
+
+    def test_unreadable_bytes_do_not_crash(self, wc, tmp_path):
+        (tmp_path / 'k').write_bytes('abc123'.encode('utf-16'))
+        with pytest.raises(wc.WhisperAuthError):
+            wc.key_header(wc.resolve_api_key('', {}, str(tmp_path / 'k')))
+
+
+class TestIpv6Zone:
+    def test_zone_is_dropped(self, wc):
+        ip = wc.parse_ip('2606:4700:4700::1111%user=alice secret\nwhisper: emit forged')
+        assert str(ip) == '2606:4700:4700::1111' and ip.is_global
+        assert not wc.parse_ip('fe80::1%eth0').is_global
+
+
+class TestReleaseVersion:
+    def test_user_agent_carries_the_newest_changelog_release(self, wc):
+        """#86: one version constant, so a request can be tied to the release that sent it."""
+        changelog = (Path(__file__).resolve().parent.parent / 'CHANGELOG.md').read_text()
+        newest = re.search(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M).group(1)
+        assert wc.CONNECTOR_VERSION == newest
+        assert wc.USER_AGENT == f'whisper-wazuh-connector/{newest}'
 
 
 class TestNoRedirect:

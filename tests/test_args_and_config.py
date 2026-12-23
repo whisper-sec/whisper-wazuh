@@ -3,6 +3,7 @@
 import json
 import os
 
+import pytest
 import whisper_client  # constants live here since the #33 client extraction
 
 
@@ -214,3 +215,44 @@ class TestMainErrorSemantics:
         assert not hasattr(wi, 'ERR_NOT_IMPLEMENTED')
         for name in ('enrich', 'send_event', 'check_dedup', 'record_dedup'):
             assert callable(getattr(wi, name))
+
+
+class TestRateLimit:
+    """#81: after the query limit nothing is enriched, so the log has to say so, debug mode or not."""
+
+    @pytest.mark.parametrize('mode', ['', 'debug'])
+    def test_logged_once_and_ends_the_run(self, wi, write_alert, log_lines, monkeypatch, mode):
+        import whisper_client
+
+        calls = []
+
+        def spent(*a, **k):
+            calls.append(a)
+            return 429, b'{"detail": "Hourly limit reached"}', {'retry-after': '1800'}
+
+        monkeypatch.setattr(whisper_client, '_http_post', spent)
+        alert = write_alert(data={'srcip': '185.220.101.1', 'dstip': '8.8.8.8'})
+        assert wi.main(['s', alert, '', '', mode]) == 1
+        assert len(calls) == 1  # the second address would get the same answer
+        lines = [line for line in log_lines() if 'class=rate-limit' in line]
+        assert len(lines) == 1
+        assert 'Hourly limit reached' in lines[0] and '100 queries an hour' in lines[0]
+
+    def test_connector_wrapper_is_silent(self, wi, log_lines, monkeypatch, capsys):
+        """whisper-logs calls the wrapper, and its stdout can be read as log events by Wazuh."""
+        import whisper_client
+
+        monkeypatch.setattr(wi, 'debug_enabled', False)
+        monkeypatch.setattr(whisper_client, '_http_post', lambda *a, **k: (429, b'', {'retry-after': '99'}))
+        with pytest.raises(wi.WhisperRateLimitError):
+            wi.execute_query('u', 'k', 'RETURN 1')
+        assert log_lines() == [] and capsys.readouterr().out == ''
+
+
+def test_key_stays_out_of_everything_written(wi, write_alert, tmp_path, log_lines, monkeypatch, capsys):
+    (tmp_path / 'k').write_text('s3cret key with spaces\n')
+    monkeypatch.setattr('whisper_client.KEY_FILE', str(tmp_path / 'k'))
+    assert wi.main(['s', write_alert(data={'srcip': '185.220.101.1'}), '', '', 'debug']) != 0
+    out = capsys.readouterr()
+    assert 's3cret' not in out.out + out.err + ''.join(log_lines())
+    assert any('class=auth' in line for line in log_lines())

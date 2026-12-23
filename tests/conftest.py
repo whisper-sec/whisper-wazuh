@@ -87,7 +87,7 @@ def cli_module():
 @pytest.fixture()
 def cli(cli_module, tmp_path, monkeypatch):
     """The whisper-investigate CLI isolated: no network (its _http_post binding is guarded),
-    no key/env leakage, KEY_FILE in tmp. run_workflow tests override cli._http_post."""
+    no key/env leakage, KEY_FILE in tmp. Tests that call the server override cli._http_post."""
     import whisper_client
 
     def _no_network(*args, **kwargs):
@@ -124,12 +124,20 @@ def router(wi, monkeypatch):
         def __init__(self):
             self.routes = []  # (substring, ioc_filter, rows)
             self.calls = []
+            self.advisories = []  # (substring, [kind, ...]) added to a matching response
+
+        def advise(self, substring, *kinds):
+            self.advisories.append((substring, kinds))
 
         def add(self, substring, rows, ioc=None):
             self.routes.append((substring, ioc, rows))
 
-        def __call__(self, api_url, api_key, cypher, params=None, timeout=10, retries=3):
+        def __call__(self, api_url, api_key, cypher, params=None, timeout=10, retries=3, advisories=None):
             self.calls.append((cypher, params))
+            if advisories is not None:
+                for substring, kinds in self.advisories:
+                    if substring in cypher:
+                        advisories.extend({'kind': k} for k in kinds)
             for substring, ioc, rows in self.routes:
                 if substring in cypher and (
                     ioc is None or (params or {}).get('ioc', (params or {}).get('v')) == ioc
@@ -140,6 +148,31 @@ def router(wi, monkeypatch):
     r = Router()
     monkeypatch.setattr(wi, 'execute_query', r)
     return r
+
+
+@pytest.fixture()
+def replay(wi, monkeypatch, load_fixture):
+    """replay('ipv4') answers every query of one recorded live run (tests/fixtures/graph_runs.json) with
+    the response production gave it. A query that was not recorded fails the test, so a changed query
+    has to be recorded again and cannot pass on a made-up answer."""
+
+    def _start(run):
+        recorded = load_fixture('graph_runs.json')['runs'][run]
+        calls = []
+
+        def execute(api_url, api_key, cypher, params=None, timeout=10, retries=3, advisories=None):
+            calls.append((cypher, params))
+            for entry in recorded:
+                if entry['query'] == cypher and entry['params'] == params:
+                    if advisories is not None:
+                        advisories.extend(entry['advisories'])
+                    return entry['rows']
+            raise AssertionError(f'query not in the recording {run!r}: {cypher}')
+
+        monkeypatch.setattr(wi, 'execute_query', execute)
+        return calls
+
+    return _start
 
 
 @pytest.fixture()
