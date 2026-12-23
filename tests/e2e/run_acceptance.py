@@ -169,11 +169,8 @@ def tc_05():
 
 
 def tc_07():
-    """Known-good seed — 8.8.8.8. Evidence-derived: known_good via adv:allowlist-vouched UNLESS
-    the live graph has added threat evidence. (2026-07: 8.8.8.8 gained an isBlacklist flag, which
-    correctly downgrades known_good -> suspicious — "trust never overrides threat", mapping §6.
-    The acceptance-doc's known_good expectation predates that listing.) The stable invariants are
-    the captured advisory + ASN and an evidence-derived (never score-copied) verdict."""
+    """Known-good seed — 8.8.8.8: named in some malware reports, and cleared by the graph's own
+    assessment (coverage known-clean), which the verdict follows (mapping §6)."""
     reset_dedup()
     inject_ip('8.8.8.8')
     src = poll_alert('8.8.8.8')
@@ -181,8 +178,9 @@ def tc_07():
     w = src['data']['whisper']
     need(w.get('advisory') == 'allowlist-vouched', f"advisory={w.get('advisory')} (want allowlist-vouched)")
     need(int(w['asn']['number']) == 15169, f"asn.number={w['asn'].get('number')}")
-    need(w['verdict'] in ('known_good', 'suspicious'), f"verdict={w['verdict']} not evidence-derived")
-    return f"advisory allowlist-vouched, asn 15169, verdict {w['verdict']} (evidence-derived)"
+    need(w['coverage'].get('data_coverage') == 'known-clean', f"coverage={w['coverage']}")
+    need(w['verdict'] == 'known_good', f"verdict={w['verdict']} (want known_good)")
+    return 'advisory allowlist-vouched, asn 15169, coverage known-clean, verdict known_good'
 
 
 def tc_09():
@@ -211,18 +209,24 @@ def tc_09():
 
 
 def tc_16():
-    """Rules render all five verdicts (wazuh-logtest, fresh from disk)."""
+    """Rules render every verdict and every refinement (wazuh-logtest, fresh from disk)."""
     events = [
-        ('known_bad', 'CRITICAL', '100505'),  # known_bad + CRITICAL escalates to 100505
-        ('suspicious', 'HIGH', '100502'),
-        ('known_good', 'INFO', '100503'),
-        ('unknown', 'NONE', '100504'),
+        ('known_bad', 'CRITICAL', '100505', {}),  # known_bad + CRITICAL escalates to 100505
+        ('suspicious', 'HIGH', '100502', {}),
+        ('known_good', 'INFO', '100503', {}),
+        ('unknown', 'NONE', '100504', {}),
+        ('unknown', 'NONE', '100504', {'tls': {'family': 'unknown'}}),
+        ('unknown', 'NONE', '100506', {'tls': {'family': 'win.remcos'}}),
+        ('suspicious', 'LOW', '100507', {'whois': {'age_days': 29}}),
+        ('unknown', 'NONE', '100504', {'whois': {'age_days': 30}}),
+        ('known_bad', 'HIGH', '100508', {'threat_context': {'actors': ['APT29']}}),
+        ('known_bad', 'CRITICAL', '100550', {'type': 'cve', 'cve': {'known_exploited': True}}),
+        ('suspicious', 'HIGH', '100551', {'type': 'cve', 'cve': {'known_exploited': False}}),
     ]
     got = []
-    for verdict, level, rule in events:
-        ev = json.dumps(
-            {'integration': 'custom-whisper', 'whisper': {'verdict': verdict, 'level': level, 'ioc': 'x'}}
-        )
+    for verdict, level, rule, extra in events:
+        whisper = {'verdict': verdict, 'level': level, 'ioc': 'x', **extra}
+        ev = json.dumps({'integration': 'custom-whisper', 'whisper': whisper})
         out = mgr(f"printf '%s\\n' '{ev}' | /var/ossec/bin/wazuh-logtest 2>&1")
         need(f"id: '{rule}'" in out or f"'{rule}'" in out, f'{verdict}/{level}: rule {rule} not selected')
         need('Alert to be generated' in out, f'{verdict}: no alert generated')
@@ -248,13 +252,13 @@ MANUAL = {
     'TC-12': 'bad API key — set an invalid key + restart; expect error class=auth (config, disruptive)',
     'TC-13': 'API unreachable — <options> api_url=https://localhost:1/; expect error class=transport',
     'TC-14': 'degraded scoring — UNIT tier (tests/, explain_unavailable.json fixture)',
-    'TC-15': 'payload guard — via TC-02 (google.com, >1M links); truncated:true, payload_bytes<61440',
+    'TC-15': 'payload guard — google.com with extra_enrichments links; truncated:true, payload_bytes<61440',
     'TC-17': 'determinism — run TC-01 twice, diff data.whisper key set/types',
     'TC-18': 'install.sh e2e — PROCEDURAL (make dev-reset + install.sh); see acceptance §3',
     'TC-19': 'secrets — repo/ossec.conf key-regex scan + /proc cmdline sample',
     'TC-20': 'uninstall.sh — PROCEDURAL',
     'TC-22': 'out-of-scope types — UNIT tier. Real FIM alerts carry TOP-LEVEL syscheck.* (the '
-    'connector inactive rows), but a whisper_test JSON nests under data.syscheck, so a '
+    'connector reads the hash and skips the path), but a whisper_test JSON nests under data.syscheck, so a '
     'faithful e2e reproduction needs a real FIM (agent file-change) event',
 }
 

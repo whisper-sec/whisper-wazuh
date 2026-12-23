@@ -1,5 +1,6 @@
 """#16 — whisper_rules.xml / whisper_test_rules.xml: well-formed + correct structure."""
 
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -17,18 +18,50 @@ def _rules(filename):
 class TestWhisperRules:
     def test_well_formed_and_ids(self):
         rules = _rules('whisper_rules.xml')
-        assert set(rules) == {'100500', '100501', '100502', '100503', '100504', '100505', '100506'}
+        assert set(rules) == {str(i) for i in range(100500, 100510)} | {'100550', '100551'}
 
-    def test_tls_c2_rule(self):
-        """#32: the opt-in TLS-fingerprint rule escalates a Cobalt Strike JARM to level 12
-        INDEPENDENT of verdict (chains off the base classifier, not off a verdict rule)."""
-        r = _rules('whisper_rules.xml')['100506']
-        assert r.get('level') == '12'
-        assert r.find('if_sid').text == '100500'  # base classifier, NOT a verdict rule
+    @staticmethod
+    def _refines(rule_id):
+        r = _rules('whisper_rules.xml')[rule_id]
         field = r.find('field')
-        assert field.get('name') == 'whisper.tls.family'  # un-prefixed
-        assert field.get('type') == 'pcre2' and field.text == '^cobalt-strike-default$'
-        assert 'whisper_c2' in r.find('group').text
+        assert field.get('type') == 'pcre2'
+        parents = {p.strip() for p in r.find('if_sid').text.split(',')}
+        return r, parents, field.get('name'), field.text
+
+    def test_tls_family_rule(self):
+        """#83: any named family, never `unknown`, at level 7: a shared TLS setup is a lead."""
+        r, parents, name, pattern = self._refines('100506')
+        assert r.get('level') == '7' and name == 'whisper.tls.family'
+        assert parents == {'100502', '100503', '100504'}  # known_bad keeps its own, higher alert
+        assert re.search(pattern, 'win.formbook') and re.search(pattern, 'unknown.variant')
+        assert not re.search(pattern, 'unknown') and not re.search(pattern, '')
+        assert '$(whisper.tls.family)' in r.find('description').text
+
+    def test_new_domain_rule(self):
+        """#85: registered in the last 30 days."""
+        r, parents, name, pattern = self._refines('100507')
+        assert name == 'whisper.whois.age_days' and parents == {'100502', '100503', '100504'}
+        assert [d for d in range(400) if re.search(pattern, str(d))] == list(range(30))
+        assert int(r.get('level')) > 7  # at least as severe as every verdict it replaces
+
+    def test_threat_actor_rule(self):
+        r, parents, name, _ = self._refines('100508')
+        assert name == 'whisper.threat_context.actors' and parents == {'100501', '100502'}
+        assert r.get('level') == '12'
+
+    def test_cve_branch(self):
+        """#84: a level 0 rule takes every CVE event before the verdict rules can call one KNOWN BAD."""
+        r, parents, name, pattern = self._refines('100509')
+        assert (r.get('level'), parents, name, pattern) == ('0', {'100500'}, 'whisper.type', '^cve$')
+        r, parents, name, pattern = self._refines('100550')
+        assert (r.get('level'), parents, pattern) == ('12', {'100509'}, '^true$')
+        r, parents, name, pattern = self._refines('100551')
+        assert (r.get('level'), parents, name) == ('3', {'100509'}, 'whisper.level')
+
+    def test_unknown_text_is_true_for_every_unknown(self):
+        """#80: `unknown` also covers indicators the graph knows well and has not judged."""
+        text = _rules('whisper_rules.xml')['100504'].find('description').text
+        assert 'no graph data' not in text and 'no threat verdict' in text
 
     def test_base_classifier(self):
         base = _rules('whisper_rules.xml')['100500']

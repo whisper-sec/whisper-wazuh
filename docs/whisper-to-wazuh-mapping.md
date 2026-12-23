@@ -1,7 +1,7 @@
 # Whisper → Wazuh data & field mapping
 
-**Status:** shipped in **v1.0.0** · verified on **Wazuh 4.14.5** · resolves
-[#3](https://github.com/whisper-sec/whisper-wazuh/issues/3)
+**Status:** shipped in **v1.0.0**, updated for **v1.3.0** (`schema_version` 1.1) · verified on
+**Wazuh 4.14.5** · resolves [#3](https://github.com/whisper-sec/whisper-wazuh/issues/3)
 
 Wazuh has no STIX-native sink. This spec defines how results from the Whisper infrastructure
 graph are projected onto Wazuh's own data model — specifically, onto the **alert JSON** that
@@ -24,7 +24,9 @@ reference integrations `integrations/virustotal.py`, `integrations/maltiverse.py
 
 **What this integration does, in one sentence:** when a Wazuh alert contains a public IP or a
 domain, a small script on the manager asks the Whisper graph about it and posts the answer back
-into Wazuh as a *new* alert the analyst sees next to the original.
+into Wazuh as a *new* alert the analyst sees next to the original. From v1.3.0 it can also look up
+file hashes, CVE ids, JA3 fingerprints and full URLs, once you add the trigger group or option for
+them (§9).
 
 ```text
   Source alert (already in Wazuh)                      Whisper graph API
@@ -42,7 +44,7 @@ into Wazuh as a *new* alert the analyst sees next to the original.
                         /var/ossec/queue/sockets/queue  (analysisd)
                                         │
                                         ▼
-                NEW alert — rule 100501 "Whisper: … KNOWN BAD (HIGH)"
+                NEW alert — rule 100502 "Whisper: … is SUSPICIOUS (MEDIUM)"
                 data.integration = custom-whisper · data.whisper.*
                                         │
                                         ▼
@@ -56,8 +58,8 @@ into Wazuh as a *new* alert the analyst sees next to the original.
 - Everything Whisper says lives in **one JSON object, `data.whisper.*`**, with a fixed field
   contract (§4) and per-indicator mapping tables (§5).
 - The **verdict** (`known_good` / `known_bad` / `suspicious` / `unknown`) is derived from
-  *evidence* — what kind of feeds list the IOC — never copied from Whisper's raw score (§6).
-  No data means `unknown`, not safe.
+  *evidence*: the graph's coverage answer, its level and the category of each listing. It is never
+  copied from the score (§6). No data means `unknown`, not safe.
 - A small on-disk **dedup cache** stops the same IOC producing duplicate enrichment alerts
   within a TTL (§7).
 - Enrichment alerts sit in their **own rule group** that the trigger filter never watches, so
@@ -76,6 +78,8 @@ into Wazuh as a *new* alert the analyst sees next to the original.
 | The correctness rules the implementation must obey | §8 |
 | Which alert fields IOCs are extracted from | §9 |
 | What's deferred, and what's still undecided | §10–§11 |
+| Which lookups are opt-in, and what each one costs | §12 |
+| What the on-demand CLI calls | §13 |
 
 Everything below is the precise contract; each section opens with a one-line plain-English
 summary so you can skim at the depth you need.
@@ -94,12 +98,14 @@ and (c) an idempotency / dedup strategy. All three are specified below.
   (Whisper → Wazuh, for detection) is post-MVP (§10, Pattern B).
 - **Indicator triggers:** **IPv4, IPv6, Domain**, extracted from alert fields (§9). IPs are
   validated with stdlib `ipaddress`; **non-global IPs are skipped**.
+- **Added in v1.3.0:** file hash (SHA-256), CVE id and JA3 triggers, each active only for the
+  trigger groups you choose, and an opt-in full URL lookup (§5.5, §9).
 - **ASN** is emitted as *context* inside IP enrichment — it is **not** a trigger.
 - **Sink:** a new correlated alert via the `analysisd` queue socket, payload under
   `data.whisper.*` (§3, §4). **Not** a side index.
 
-**Out of scope (MVP):** ASN/URL/hash/email *triggers*; CDB feed / detection direction; dashboard
-plugin; backfill of historical alerts; multi-hop graph traversal. See §10.
+**Out of scope:** ASN and email *triggers*, and file paths (`syscheck.path`); CDB feed / detection
+direction; dashboard plugin; backfill of historical alerts; multi-hop graph traversal. See §10.
 
 ---
 
@@ -259,15 +265,15 @@ integrations (`{'integration': '<name>', '<name>': {…}}`):
 {
   "integration": "custom-whisper",
   "whisper": {
-    "schema_version": "1.0",
+    "schema_version": "1.1",
     "ioc": "185.220.101.1",
     "type": "ipv4",
     "known": true,
     "available": true,
     "verdict": "suspicious",
-    "risk_score": 7.35,
-    "level": "HIGH",
-    "permalink": "https://graph.whisper.online/ip/185.220.101.1",
+    "risk_score": 22.5,
+    "level": "MEDIUM",
+    "permalink": "https://console.whisper.security/investigate?q=185.220.101.1",
     "graph_node_id": "ipv4/185.220.101.1",
     "source_ref": {
       "rule_id": "5710",
@@ -276,20 +282,26 @@ integrations (`{'integration': '<name>', '<name>': {…}}`):
       "field_path": "data.srcip",
       "original_full_log": "…first 512 chars of the source alert's full_log…"
     },
-    "asn": { "number": 60729 },
-    "prefix": "185.220.101.0/24",
-    "prefix_threat": { "level": "CRITICAL", "score": 14, "is_threat": true, "threat_neighbor_count": 151 },
-    "geo": { "country": "DE" },
-    "threat_feed": {
-      "feeds": ["dan-tor-exit", "stamparm-ipsum", "tor-exit-nodes", "stopforumspam-listed-ip-7d"],
-      "categories": ["TOR Network", "General Blacklists"],
-      "flags": ["isThreat", "isTor", "isSpam", "isAnonymizer"],
-      "sources_count": 4,
-      "first_seen": "2026-06-22T19:25:52Z",
-      "last_seen": "2026-06-29T12:11:13Z"
+    "asn": {
+      "number": 60729,
+      "name": "TORSERVERS-NET",
+      "org": "Stiftung Erneuerbare Freiheit",
+      "country": "DE",
+      "reputation": { "score": 50.0, "category": "SUSPICIOUS" }
     },
-    "tags": ["tor", "anonymizer", "spam"],
-    "coverage": { "granularity": "ipv4" },
+    "prefix": "185.220.101.0/24",
+    "prefix_threat": { "level": "LOW", "score": 2.4, "is_threat": true, "threat_neighbor_count": 182 },
+    "geo": { "country": "DE", "city": "Berlin (Charlottenburg-Wilmersdorf), DE" },
+    "threat_feed": {
+      "feeds": ["duggytuxy-datashield-critical", "firehol-abusers-1d", "stamparm-ipsum", "tor-exit-nodes", "…"],
+      "categories": ["blacklists", "proxies", "spam", "tor"],
+      "flags": ["isThreat", "isSpam", "isBlacklist", "isTor", "isAnonymizer"],
+      "sources_count": 8,
+      "first_seen": "2026-08-26T14:45:23.568618858Z",
+      "last_seen": "2026-12-23T00:01:55.250052168Z"
+    },
+    "tags": ["anonymizer", "blacklist", "spam", "threat", "tor"],
+    "coverage": { "granularity": "ipv4", "data_coverage": "ambiguous" },
     "dedup_key": "ipv4|185.220.101.1|001",
     "truncated": false
   }
@@ -299,16 +311,20 @@ integrations (`{'integration': '<name>', '<name>': {…}}`):
 Indexed, this becomes `data.integration = "custom-whisper"`, `data.whisper.verdict = "suspicious"`,
 `data.whisper.threat_feed.feeds = [...]`, etc.
 
-> **No `null` anywhere:** nullable fields (`advisory`, `asn.name` — AS60729 has no `HAS_NAME` —
-> `geo.city`, `unmapped_summary`, `coverage.shared_host`, and `coverage.data_coverage` when the engine returns none) are **omitted** when
-> unknown, never sent as JSON `null`: analysisd stringifies `null` into the literal keyword
-> `"null"` (§2.4, verified live). Empty *lists* are kept.
+The graph values above were read live on 2026-12-23 and drift with the graph. The keys and types do
+not. The `source_ref` values are illustrative.
 
-> **Why `suspicious`, not `known_bad`, at `level: HIGH`?** This is the core principle in action
-> (§6): the Whisper score/level is *evidence*, not the verdict. Here the feeds are Tor /
-> anonymizer / general-blocklist categories — no confirmed-bad category (C2, malware, phishing)
-> — so despite a HIGH score the evidence-derived verdict is `suspicious`. A domain with a
-> confirmed `known_bad` verdict is shown in §4.4.
+> **No `null` anywhere:** nullable fields (`advisory`, `asn.name`, `geo.city`, `whois.created`,
+> `unmapped_summary`, `coverage.shared_host`, and `coverage.data_coverage` when the engine returns
+> none) are **omitted** when unknown, never sent as JSON `null`: analysisd stringifies `null` into
+> the literal keyword `"null"` (§2.4, verified live). Empty *lists* are kept, with the exceptions
+> named in §5: withheld contact data and `threat_context` are left out entirely.
+
+> **Why `suspicious` and not `known_bad`?** The Whisper score and level are *evidence*, not the
+> verdict (§6). The graph's coverage answer is `ambiguous`, and the listings are blocklist, spam, Tor
+> and proxy categories. None of them is a confirmed-bad category (C2, malware, phishing), so the
+> verdict would stay `suspicious` even at level HIGH. A domain with a `known_bad` verdict is shown
+> in §4.4.
 
 ### 4.2 Common envelope fields
 
@@ -318,18 +334,18 @@ fields locked in issue #1 §3.7; the rest are additions this spec introduces and
 
 | Field | Type | Description |
 |---|---|---|
-| `schema_version` | keyword | Envelope version (`"1.0"`). Lets rules/queries evolve without ambiguity. |
-| `ioc` | keyword | The indicator value that was enriched. |
-| `type` | keyword | `ipv4` \| `ipv6` \| `domain`. |
-| `known` | boolean | Whisper has a real graph **node** for this IOC. Determined by an anchored `MATCH` (or a feed listing, which implies a node) — **not** by `explain().found`, which returns `true` for any well-formed domain even with no node (verified 2026-07-06). Distinct from `verdict`: "known" = *the graph knows it*, not *it is safe*. |
+| `schema_version` | keyword | Envelope version. `"1.1"` from v1.3.0, `"1.0"` before. The changed fields are listed under [What changed in 1.1](#45-what-changed-in-11). |
+| `ioc` | keyword | The indicator value that was enriched. A JA3 value carries the prefix `ja3:`, because a bare one looks like an MD5 file hash. A URL is the cleaned form that was sent (§9.1). |
+| `type` | keyword | `ipv4` \| `ipv6` \| `domain` \| `hash` \| `cve` \| `ja3` \| `url`. |
+| `known` | boolean | Whisper has a real graph **node** for this IOC. Determined by an anchored `MATCH` (or a feed listing, which implies a node) — **not** by `explain().found`, which returns `true` for any well-formed domain even with no node (verified 2026-07-06). For `hash`, `cve`, `ja3` and `url` it means the graph answered with coverage other than `no-data`. Distinct from `verdict`: "known" = *the graph knows it*, not *it is safe*. |
 | `verdict` | keyword | `known_good` \| `known_bad` \| `suspicious` \| `unknown` — **evidence-derived** (§6). Never a raw copy of the Whisper score. |
-| `risk_score` | float | Whisper `explain().score` (unbounded float, typ. 0–100+). **Evidence surfaced, never the sole verdict.** Emit consistently as a number (see §2.4 type rule). |
-| `level` | keyword | Whisper `explain().level` enum (`UNKNOWN` \| `NONE` \| `INFO` \| `LOW` \| `MEDIUM` \| `HIGH` \| `CRITICAL`), verbatim. `INFO` is a real value (e.g. `8.8.8.8`) — the verdict gates treat it as no-severity (evidence must come from a category/flag). `UNKNOWN` means the engine did not assess the indicator; it never derives `known_good` (§6). |
+| `risk_score` | float | Whisper `explain().verdictScore`, the score after the graph has reconciled listings with its allowlists. Before v1.3.0 this was the deprecated `score`, which can be higher: for `github.com` the two read 0.0 and 7.8 (2026-12-22). **Evidence surfaced, never the sole verdict.** Left out for `cve`, `ja3` and `url`. |
+| `level` | keyword | Whisper `explain().level` enum (`UNKNOWN` \| `NONE` \| `INFO` \| `LOW` \| `MEDIUM` \| `HIGH` \| `CRITICAL`), verbatim. `INFO` is a real value (e.g. `8.8.8.8`) — the verdict gates treat it as no-severity (evidence must come from a category/flag). `UNKNOWN` means the engine did not assess the indicator; it never derives `known_good` (§6). `NONE` is also written when the graph gives no level, as for `ja3`. |
 | `available` | boolean | Whisper `explain().available` — the scoring backend answered. `false` (degraded / `retryAfter`) forces `verdict = unknown` (§6, §11). |
-| `advisory` | keyword *(omitted when unknown)* | The **top-level** `explain()` advisory (e.g. `allowlist-vouched`) — **not** a `coverage` sub-field. Signals an allowlist vouch that downgrades an otherwise-listed IP. **Never `null`** — nullable fields are stripped before send (§2.4). |
-| `permalink` | keyword | Deep link to the Whisper graph view for the IOC. |
-| `graph_node_id` | keyword | Stable Whisper node id (e.g. `ipv4/185.220.101.1`). |
-| `coverage` | object | `granularity` ← IOC type (always present). `data_coverage` ← the scalar `explain().coverage` string (e.g. `no-data`, `known-clean`, `ambiguous`, `not-applicable`), omitted when absent; a non-string value is dropped with an `unmapped_summary` note (§8). It lives in this sub-field because `coverage` itself is an object in the indexer template. `shared_host` is not available at the REST layer and is **omitted** (never `null`). |
+| `advisory` | keyword *(omitted when unknown)* | The **top-level** `explain()` advisory (e.g. `allowlist-vouched`) — **not** a `coverage` sub-field. `allowlist-vouched` means an allowlist vouches for an otherwise listed indicator. `url-scoped-listing` means the listings are about single URLs on the host and not the host itself. **Never `null`** — nullable fields are stripped before send (§2.4). |
+| `permalink` | keyword *(ip and domain types only)* | `https://console.whisper.security/investigate?q=<ioc>`. Someone without a Whisper account sees a sign-in page there; an account is free to create. Left out for `hash`, `cve`, `ja3` and `url`. |
+| `graph_node_id` | keyword *(ip and domain types only)* | Stable Whisper node id (e.g. `ipv4/185.220.101.1`). |
+| `coverage` | object | `granularity` ← IOC type (always present): `ipv4`, `ipv6`, `hostname`, `file-hash`, `cve`, `tls-fingerprint` or `url`. `data_coverage` ← the scalar `explain().coverage` string: `known-clean`, `malicious-evidenced`, `ambiguous`, `unassessed`, `no-data`, `listing-stopped`, `known-hash`, `known-cve` or `known-fingerprint`. It is what the verdict gates read first (§6). Omitted when absent; a non-string value is dropped with an `unmapped_summary` note (§8). It lives in this sub-field because `coverage` itself is an object in the indexer template. `shared_host` is not available at the REST layer and is **omitted** (never `null`). |
 | `source_ref` | object | Linkage back to the triggering alert: `rule_id`, `alert_id`, `agent_id`, `field_path` (the `SUPPORTED_FIELD_PATHS` entry that produced the IOC, recorded in `data.`-prefixed form, e.g. `data.srcip`), `original_full_log` (truncated). |
 | `dedup_key` | keyword | The idempotency key that suppressed/allowed this alert (§7). |
 | `unmapped_summary` | text *(omitted when nothing was dropped)* | One-line summary of Whisper data the connector saw but did **not** map (no silent drops, §8). Absent — not `null` — when there is nothing to report (§2.4). |
@@ -369,25 +385,26 @@ fields and relies on OpenSearch **coercion** of the stringified values (verified
 
 | Field | Type |
 |---|---|
-| `risk_score`, `variants.confidence`, `asn.reputation.*`, `prefix_threat.score` | `float` |
-| `asn.number`, `threat_feed.sources_count`, `links.inbound_total`/`outbound_total`/`suspicious_count`, `prefix_threat.threat_neighbor_count`, `tls.cluster_size`/`count` | `long` |
-| `known`, `available`, `truncated`, `coverage.shared_host`, `prefix_threat.is_threat` | `boolean` |
-| `threat_feed.first_seen`/`last_seen` | `date` |
+| `risk_score`, `variants.confidence`, `asn.reputation.score`, `prefix_threat.score`, `cve.epss`, `cve.cvss` | `float` |
+| `asn.number`, `threat_feed.sources_count`, `links.inbound_total`/`outbound_total`/`suspicious_count`, `prefix_threat.threat_neighbor_count`, `tls.cluster_size`/`count`, `whois.age_days` | `long` |
+| `known`, `available`, `truncated`, `coverage.shared_host`, `prefix_threat.is_threat`, `cve.known_exploited`, `cve.ransomware` | `boolean` |
+| `threat_feed.first_seen`/`last_seen`, `whois.created` | `date` |
 
 All numeric/date entries carry `ignore_malformed: true` — a bad value drops the **field**, never
 the alert. Keep the object shallow to stay well under `total_fields.limit` (§2.4).
 
 ### 4.4 Worked example — domain (`known_bad`)
 
-Illustrative payload for a phishing typosquat, exercising the richer domain shape (§5.2). Its
-`verdict` **does** follow the §6 chain: `level HIGH` + a confirmed-bad `Phishing` category →
-`known_bad`.
+Illustrative payload for a phishing typosquat, exercising the richer domain shape (§5.2). The host
+and its values are invented. Its `verdict` **does** follow the §6 chain: `level HIGH` + a
+confirmed-bad `phishing` category → `known_bad`. This is the default shape without contact data in
+the plan: `links` and `variants` are opt-in (§12), and the withheld contact fields are absent.
 
 ```json
 {
   "integration": "custom-whisper",
   "whisper": {
-    "schema_version": "1.0",
+    "schema_version": "1.1",
     "ioc": "paypa1-secure.example",
     "type": "domain",
     "known": true,
@@ -395,7 +412,7 @@ Illustrative payload for a phishing typosquat, exercising the richer domain shap
     "verdict": "known_bad",
     "risk_score": 62.4,
     "level": "HIGH",
-    "permalink": "https://graph.whisper.online/domain/paypa1-secure.example",
+    "permalink": "https://console.whisper.security/investigate?q=paypa1-secure.example",
     "graph_node_id": "hostname/paypa1-secure.example",
     "source_ref": {
       "rule_id": "62123",
@@ -410,30 +427,43 @@ Illustrative payload for a phishing typosquat, exercising the richer domain shap
     },
     "whois": {
       "registrar": "NameCheap, Inc.",
-      "registered_by": "WhoisGuard Protected",
-      "email": ["abuse@whoisguard.example"], "phone": ["+1.6613102107"]
+      "registrar_id": "iana:1068",
+      "created": "2026-06-24",
+      "age_days": 7
     },
     "spf": { "include": ["_spf.cheap-dns.example"], "a": [], "mx": [], "ip": [], "exists": [] },
-    "links": {
-      "inbound": [], "inbound_total": 0,
-      "outbound": ["paypal.com", "cdn.hosting.example"], "outbound_total": 2
-    },
-    "variants": [
-      { "variant": "paypa1-secure.example", "method": "homoglyph", "confidence": 0.9 }
-    ],
     "threat_feed": {
-      "feeds": ["openphish", "phishtank"], "categories": ["Phishing"],
+      "feeds": ["openphish", "phishtank"], "categories": ["phishing"],
       "flags": ["isThreat", "isPhishing"], "sources_count": 2,
       "first_seen": "2026-06-30T08:14:00Z", "last_seen": "2026-07-01T22:40:00Z"
     },
-    "tags": ["phishing"],
-    "coverage": { "granularity": "hostname" },
+    "tags": ["phishing", "threat"],
+    "coverage": { "granularity": "hostname", "data_coverage": "malicious-evidenced" },
     "dedup_key": "domain|paypa1-secure.example|004",
-    "unmapped_summary": "2 CT observations not mapped",
+    "unmapped_summary": "contact data withheld (not in this plan)",
     "truncated": false
   }
 }
 ```
+
+### 4.5 What changed in 1.1
+
+v1.3.0 changes the values or the meaning of these fields. Check saved searches, dashboards,
+visualisations and your own rules that use them. Alerts indexed before the upgrade keep the old
+values, so a search that spans the upgrade needs both.
+
+| Field | Before (1.0) | From 1.1 | What to change |
+|---|---|---|---|
+| `threat_feed.categories` | Display names from a table in the connector: `C2 Servers`, `Phishing`, `TOR Network`, `General Blacklists` | The graph's own category slugs: `c2`, `phishing`, `tor`, `blacklists`, `malware-distribution`, `popularity` | Replace the names in filters and visualisations. Every listing now has a category, so counts go up |
+| `risk_score` | `explain().score` (deprecated by the graph) | `explain().verdictScore` | Review thresholds. Hosts that an allowlist vouches for read lower |
+| `asn.reputation` | `threatDensityScore`, `graphMetricsScore`, `historicalScore`, `prefixAgeScore` | `score` and `category` | The four old keys are gone. Use `asn.reputation.score` and `asn.reputation.category` |
+| `geo.city` | A raw id such as `geoname:2950159`, or an older name | A readable name such as `Mountain View, US` | Replace `geoname:` values |
+| `whois.registrar`, `whois.previous_registrar` | A raw id such as `iana:292` | A readable name such as `MarkMonitor Inc.` | Search the id in the new `whois.registrar_id` and `whois.previous_registrar_id`. Ids do not change when a registrar is renamed |
+| `whois.registered_by`, `whois.email`, `whois.phone` | Empty when the plan has no contact data, as if the domain had none | Absent when withheld, with a note in `unmapped_summary` | Do not read an absent field as "no contact" |
+| `prefix`, `prefix_threat` | The registered prefix | The announced prefix | Values can differ from older alerts for the same IP |
+| `permalink` | `https://graph.whisper.online/…`, which returned 404 | `https://console.whisper.security/investigate?q=<ioc>`, IP and domain types only | Nothing, unless you parse the URL |
+| `links`, `variants` | On by default for domains | Opt-in (§12) | Add `"links"` and `"variants"` to `extra_enrichments` to keep them |
+| `verdict` | Derived from a feed list frozen in July 2026 | Derived from the graph's coverage and per-listing category (§6) | Expect fewer `unknown` and `suspicious` alerts for well-known sites |
 
 ---
 
@@ -449,40 +479,41 @@ Notation for the **Whisper source** column:
 - `explain().<field>` — from `CALL explain(ioc)` (the authoritative threat verdict).
 - A Cypher pattern — an **anchored, directional** traversal (one per category; §8).
 
-> **Threat evidence comes from `explain().sources[]`, not Cypher `LISTED_IN`.** Verified
-> 2026-07-02: for some IOCs (e.g. `8.8.8.8`) the `(:IPV4)-[:LISTED_IN]->(:FEED_SOURCE)` edges
-> resolve to empty/uncategorised feed nodes, while `explain().sources[]` correctly returns the
-> feeds with `{feedId, weight, firstSeen, lastSeen}`. Populate `threat_feed.feeds[]` from
-> `explain().sources[]`; use `LISTED_IN → BELONGS_TO → CATEGORY` only as *best-effort* category
-> labelling on top.
+> **Threat evidence comes from `explain().sources[]`, not Cypher `LISTED_IN`.** Each entry carries
+> `feedId`, `category`, `isThreat`, `isPopularity`, `liveness`, `weight`, `firstSeen` and `lastSeen`.
+> The connector takes the category and the polarity of every listing from there. Up to v1.2.2 it
+> used a static `feedId → category` table instead, which knew 47 of the 426 live feeds on
+> 2026-12-22. That table is gone.
 
 ### 5.1 IPv4 & IPv6 (identical mapping)
 
 `type` = `ipv4` / `ipv6`. IPv6 has the **same** node property set as IPv4, with one difference:
-IPv6 has **no `HAS_COUNTRY` edge** — its country comes via `LOCATED_IN → CITY` or via its ASN.
+IPv6 has **no `HAS_COUNTRY` edge**, so its country comes from its ASN.
 
 | Whisper source | → `data.whisper.*` | Type | Notes |
 |---|---|---|---|
-| `explain().score` / `.level` | `risk_score` / `level` | float / keyword | Verdict derived in §6, not copied. |
+| `explain().verdictScore` / `.level` | `risk_score` / `level` | float / keyword | Verdict derived in §6, not copied. |
 | `explain().sources[].feedId` | `threat_feed.feeds[]` | keyword[] | Authoritative feed list. |
 | `explain().sources[]` count | `threat_feed.sources_count` | integer | `len(sources)`. |
 | `min/max explain().sources[].firstSeen/lastSeen` | `threat_feed.first_seen` / `last_seen` | date (ISO-8601) | ISO-8601 from `sources[]` (node `threatFirstSeen/LastSeen` are epoch-ms — do **not** mix; §11). |
 | `node.is*` (true only) — `isThreat,isTor,isC2,isMalware,isPhishing,isSpam,isBruteforce,isScanner,isBlacklist,isAnonymizer,isProxy,isVpn,isBotnet,isDga,isExfilDestination,isOfacSanctioned,isStateActor,isReputation,isWhitelist` | `threat_feed.flags[]` | keyword[] | **Positive flags only** (omit false — avoids a noisy 19-col table). Raw Whisper flag names = stable keys. |
-| feed `CATEGORY` names (best-effort) | `threat_feed.categories[]` | keyword[] | Via `LISTED_IN → BELONGS_TO → CATEGORY` where materialised; needs a static `feedId → category` map for feeds the graph doesn't categorise (§11). |
-| normalised from flags + categories | `tags[]` | keyword[] | Lowercased convenience tags (`tor`, `c2`, `phishing`, …) derived from `flags[]`/`categories[]`. |
-| `(ip)-[:BELONGS_TO]->(:PREFIX)<-[:ROUTES]-(:ASN)`; `asn.name` → int after `AS` | `asn.number` | integer | **No direct IP→ASN edge.** `ROUTES` is directed `ASN→PREFIX`. `asn.name` e.g. `AS15169` → `15169`. |
-| `(asn)-[:HAS_NAME]->(:ASN_NAME).name` | `asn.name` | keyword | Human label, e.g. `GOOGLE - Google LLC`. (Not `ASN.name`, which is the number; not `REGISTERED_BY`.) May be **absent** — some ASNs have no `HAS_NAME` edge (verified: AS60729). |
-| `(ip)-[:HAS_COUNTRY]->(:COUNTRY).name` (IPv4) / `(ip)-[:LOCATED_IN]->(:CITY)` (IPv6) | `geo.country` | keyword | ISO country code. Best-effort — anycast IPs report the operator HQ, not the edge (§11). |
-| `(ip)-[:LOCATED_IN]->(:CITY).name` | `geo.city` | keyword | e.g. `Mountain View, US`. Absent for anycast. |
-| `(ip)-[:BELONGS_TO]->(:PREFIX).name` | `prefix` | keyword | RIR/announced prefix (CIDR). |
-| `(ip)-[:BELONGS_TO]->(:PREFIX)` threat props (`threatLevel,threatScore,isThreat,threatNeighborCount`) | `prefix_threat.{level,score,is_threat,threat_neighbor_count}` | object | **#29 — rides the same `BELONGS_TO→PREFIX` traversal (no extra round-trip).** The registered prefix carries its own threat verdict independent of the ASN aggregate (verified `185.220.101.0/24` → `CRITICAL, 151 neighbors` while `AS60729` reads `NONE`), so the granular /prefix/ signal is the actionable one. **Signal-gated:** omitted entirely for benign prefixes (a `NONE` level is not emitted). ASN-level aggregate deliberately not emitted (only 2/116 k ASNs carry a non-`NONE` level; noise for hyperscalers — `asn.reputation` already scores the ASN). BGP-hijack (announced≠registered ASN) → the `bgp-hijack-exposure` on-demand workflow, not per-alert (legitimate MOAS is common). |
+| `explain().sources[].category` | `threat_feed.categories[]` | keyword[] | The graph's own slugs, such as `c2`, `phishing`, `malware-distribution`, `blacklists`, `tor`, `popularity`. Sorted and unique. Before v1.3.0 these were display names (§4.5). |
+| normalised from flags + categories | `tags[]` | keyword[] | Lowercased convenience tags (`tor`, `c2`, `phishing`, …). They come from `flags[]`, and for `suspicious` and `known_bad` also from the categories of the threat listings. |
+| `(ip)-[:ANNOUNCED_BY]->(:ANNOUNCED_PREFIX)<-[:ROUTES]-(:ASN)`; `asn.name` → int after `AS` | `asn.number` | integer | **No direct IP→ASN edge.** `ROUTES` is directed `ASN→ANNOUNCED_PREFIX`. `AS15169` → `15169`. |
+| properties of the same `ASN` node | `asn.{name,org,country,reputation}` | object | See §5.3. |
+| `(ip)-[:HAS_COUNTRY]->(:COUNTRY).name` (IPv4), else the country of the ASN | `geo.country` | keyword | ISO country code. IPv6 always uses the country of the ASN. Best-effort: anycast IPs report the operator HQ, not the edge (§11). |
+| `(ip)-[:LOCATED_IN]->(:CITY).displayName` | `geo.city` | keyword | A readable name, e.g. `Mountain View, US`. Never a `geoname:` id. |
+| `(ip)-[:ANNOUNCED_BY]->(:ANNOUNCED_PREFIX).name` | `prefix` | keyword | The prefix announced in BGP (CIDR). |
+| threat properties of the same node (`threatLevel,threatScore,isThreat,threatNeighborCount`) | `prefix_threat.{level,score,is_threat,threat_neighbor_count}` | object | **#29.** Comes from the network query above, so it costs no extra call. The prefix has its own threat reading, separate from the IP's: `185.220.101.0/24` read `LOW` with 182 threat-listed neighbours on 2026-12-23 while the IP itself read `MEDIUM`. **Signal-gated:** left out for prefixes with no threat reading. BGP hijack checks are on demand (`bgp-hijack-exposure`, §13) and not per alert, because an address block with more than one origin is often legitimate. |
 | reverse `RESOLVES_TO` / co-host | `related.neighbors[]` + `related.neighbors_total` | object[] + int | **Deferred / best-effort — see §11.** A plain reverse `MATCH (h:HOSTNAME)-[:RESOLVES_TO]->(ip {name})` is rejected as an unanchored 2.6 B-node scan; needs a co-hosting workflow or passive-DNS path. Omit (with a note in `unmapped_summary`) if unavailable. |
-| `(ip)-[:EMITS_TLS_FINGERPRINT]->(:TLS_FINGERPRINT)` | `tls.{fingerprint,kind,family,cluster_size,count}` | object | **#32 — OPT-IN (`extra_enrichments: ["tls_fingerprint"]`, §12), IPv4 only.** A JARM match; `family` (e.g. `cobalt-strike-default`) is the actionable C2 label rule 100506 keys on. `cluster_size` = IPs sharing the fingerprint (NOT a known-bad count). **Emitted only when the edge exists** — the catalog is a frozen, sparse snapshot, so absence is never rendered. Verified live: `64.227.45.20` → CS-default JARM (cluster 139) while its verdict reads `unknown` — catches C2 the feeds miss. |
+| `CALL whisper.context(ip)` | `threat_context.{actors,actor_ids,techniques,technique_ids}` | object | **#85.** Only for `suspicious` and `known_bad`. See §5.4. |
+| `(ip)-[:EMITS_TLS_FINGERPRINT]->(:TLS_FINGERPRINT)` | `tls.{fingerprint,kind,family,category,cluster_size,count}` | object | **#32, #83. OPT-IN (`extra_enrichments: ["tls_fingerprint"]`, §12), IPv4 only.** A JA3S or JA4S value the address answers with; `kind` is `ja3s` or `ja4s`. When an address has several, a named `family` is preferred over `unknown`. Rule 100506 fires on a named family. `cluster_size` is the number of IPs that share the value, **not** a known-bad count. **Emitted only when the edge exists.** Coverage is thin, so a missing `tls` object says nothing about the address. |
 
 ### 5.2 Domain
 
-`type` = `domain`. Each category is a **separate anchored, directional** query builder (§8), never
-one broad `-[r]-`. Edge directions verified live on `google.com`, 2026-07-02.
+`type` = `domain`. Outgoing records come from one anchored query with a typed relationship list, and
+incoming records (NS, MX) from a second one, both limited per relationship type. The query is never
+a broad `-[r]-` (§8). Before v1.3.0 each row below was its own query, 23 in total for one domain.
 
 | Category | Whisper source (directional Cypher) | → `data.whisper.*` | Type | Notes |
 |---|---|---|---|---|
@@ -491,25 +522,32 @@ one broad `-[r]-`. Edge directions verified live on `google.com`, 2026-07-02.
 | CNAME | `(d)-[:ALIAS_OF]->(:HOSTNAME)` | `dns.cname[]` | keyword[] | |
 | NS | `(d)<-[:NAMESERVER_FOR]-(ns:HOSTNAME)` | `dns.ns[]` | keyword[] | **`<-` direction** — NS/MX edges point neighbour→seed. Wrong direction silently returns the domains the seed *serves*, not its own records. |
 | MX | `(d)<-[:MAIL_FOR]-(mx:HOSTNAME)` | `dns.mx[]` | keyword[] | **`<-` direction** (as NS). |
-| Registrar | `(d)-[:HAS_REGISTRAR]->(:REGISTRAR)` | `whois.registrar` | keyword | Query **before** previous-registrar (ordering is load-bearing). |
-| Previous registrar | `(d)-[:PREV_REGISTRAR]->(:REGISTRAR)` | `whois.previous_registrar` | keyword | Same `REGISTRAR` node can appear under both; current-state (`HAS_REGISTRAR`) wins by first-writer dedup (§8). |
-| Registered by | `(d)-[:REGISTERED_BY]->(:ORGANIZATION)` | `whois.registered_by` | keyword | Registrant org. |
-| WHOIS email | `(d)-[:HAS_EMAIL]->(:EMAIL)` | `whois.email[]` | keyword[] | Sparse; emitted as `[]` when unknown (stable structure for idempotency — §7/§8), not omitted. |
-| WHOIS phone | `(d)-[:HAS_PHONE]->(:PHONE)` | `whois.phone[]` | keyword[] | Sparse. |
+| Registrar | `(d)-[:HAS_REGISTRAR]->(:REGISTRAR)`, `registrarName` and `name` | `whois.registrar` + `whois.registrar_id` | keyword | A readable name (`MarkMonitor Inc.`) and the stable id (`iana:292`). Search the id when a registrar may have been renamed. |
+| Previous registrar | `(d)-[:PREV_REGISTRAR]->(:REGISTRAR)` | `whois.previous_registrar` + `whois.previous_registrar_id` | keyword | The same `REGISTRAR` node can appear under both; the current registrar wins (§8). |
+| Created | `CALL whisper.history.whois(domain)`, the newest record | `whois.created` | date | `YYYY-MM-DD`. For a subdomain it is the date of the registrable parent. Left out when there is no date. |
+| Domain age | days from `whois.created` to the lookup | `whois.age_days` | integer | Rule 100507 fires on 0 to 29. Left out when there is no date. |
+| Registered by | `(d)-[:REGISTERED_BY]->(:ORGANIZATION)` | `whois.registered_by` | keyword | Registrant org. **Contact data**, see the note below. |
+| WHOIS email | `(d)-[:HAS_EMAIL]->(:EMAIL)` | `whois.email[]` | keyword[] | **Contact data.** |
+| WHOIS phone | `(d)-[:HAS_PHONE]->(:PHONE)` | `whois.phone[]` | keyword[] | **Contact data.** |
 | SPF | `(d)-[:SPF_INCLUDE\|SPF_A\|SPF_MX\|SPF_IP\|SPF_REDIRECT\|SPF_EXISTS]->(…)` | `spf` | object | `{include[], a[], mx[], ip[], redirect, exists[]}` — the policy graph, not a raw record string. |
-| Links (out) | `(d)-[:LINKS_TO]->(:HOSTNAME)` | `links.outbound[]` + `links.outbound_total` | keyword[] + int | **Cap displayed to N (e.g. 25); total is a bounded count** — hub domains exceed 1 M links and cannot be exact-counted (§8). |
-| Links (in) | `(d)<-[:LINKS_TO]-(:HOSTNAME)` | `links.inbound[]` + `links.inbound_total` | keyword[] + int | As above. Many inbound links from legit sites = trust signal. |
-| Links (suspicious) | `(d)-[:LINKS_TO]->(o:HOSTNAME) WHERE o.isThreat` (bounded 500) | `links.suspicious_count` | int | **#30 — guilt by association:** how many outbound targets are threat-listed. **Emitted only when > 0** (a clean domain stays quiet). Verified live 2026-07-11 (`google.com` → 1). |
-| Variants | in-process generator + existence check (see note) | `variants[]` | object[] | `{variant, method, confidence}`. Registered look-alikes only (`exists ≠ malicious`). |
+| Links (out) | `(d)-[:LINKS_TO]->(:HOSTNAME)` | `links.outbound[]` + `links.outbound_total` | keyword[] + int | **OPT-IN (`"links"`, §12) from v1.3.0.** **Cap displayed to N (e.g. 25); total is a bounded count** — hub domains exceed 1 M links and cannot be exact-counted (§8). |
+| Links (in) | `(d)<-[:LINKS_TO]-(:HOSTNAME)` | `links.inbound[]` + `links.inbound_total` | keyword[] + int | Opt-in, as above. Many inbound links from legit sites = trust signal. |
+| Links (suspicious) | `(d)-[:LINKS_TO]->(o:HOSTNAME) WHERE o.isThreat` (bounded 500) | `links.suspicious_count` | int | Opt-in, as above. **#30 — guilt by association:** how many outbound targets are threat-listed. **Emitted only when > 0** (a clean domain stays quiet). Verified live 2026-07-11 (`google.com` → 1). |
+| Variants | in-process generator + existence check (see note) | `variants[]` | object[] | **OPT-IN (`"variants"`, §12) from v1.3.0.** `{variant, method, confidence}`. Registered look-alikes only (`exists ≠ malicious`). |
+| Threat context | `CALL whisper.context(domain)` | `threat_context.{actors,actor_ids,techniques,technique_ids}` | object | Only for `suspicious` and `known_bad`. See §5.4. |
 | Threat feed | `explain().sources[]` + `node.is*` | `threat_feed.{feeds[],categories[],flags[],sources_count,first_seen,last_seen}` | object | As §5.1. Domain first/last-seen come from `explain().sources[]` (HOSTNAME nodes lack `threatFirstSeen/LastSeen`). Evidence only. |
-| Verdict | `explain().level`/`.score` + Popularity/Trust feeds | `verdict` / `risk_score` / `level` | — | §6. |
+| Verdict | `explain().coverage`, `.level`, `.sources[]` + `node.is*` | `verdict` / `level` | — | §6. `risk_score` is `explain().verdictScore`. |
 
-> **Variants source:** the graph has no `LOOKALIKE_OF` edge, and the connector can only speak
-> Cypher to `/api/query`. Mirror the opencti approach: generate typosquat candidates in-process
-> (`homoglyph` 0.9, `omission`/`transposition`/`repetition` 0.7, `tld-swap` 0.5, `hyphenation`
-> 0.3), then confirm registration with a single `UNWIND` existence query. (The richer
-> `CALL whisper.variants(domain)` returns `{variant, method, exists, confidence, confidenceLabel}`
-> but is a procedure, not available via plain Cypher in the same way — see §11.)
+> **Contact data depends on the plan.** `whois.registered_by`, `whois.email` and `whois.phone` appear
+> only when the API key's plan includes contact data. Keyless use and the Free plan do not include
+> it. The fields are then **absent**, and `unmapped_summary` says
+> `contact data withheld (not in this plan)`. They are also absent when the graph has no WHOIS record
+> for the domain. An absent field does not mean the domain has no contact.
+
+> **Variants source:** the graph has no `LOOKALIKE_OF` edge. The connector mirrors the opencti
+> approach: it generates typosquat candidates in-process (`homoglyph` 0.9,
+> `omission`/`transposition`/`repetition` 0.7, `tld-swap` 0.5, `hyphenation` 0.3), then confirms
+> registration with a single `UNWIND` existence query.
 
 ### 5.3 ASN (context only, emitted inside IP enrichment)
 
@@ -518,128 +556,134 @@ Never a standalone trigger. Emitted under `data.whisper.asn` when enriching an I
 | Whisper source | → `data.whisper.asn.*` | Type | Notes |
 |---|---|---|---|
 | `asn.name` → int after `AS` | `number` | integer | e.g. `AS15169` → `15169`. |
-| `(asn)-[:HAS_NAME]->(:ASN_NAME).name` | `name` | keyword | e.g. `GOOGLE - Google LLC`. |
-| `(asn)-[:HAS_COUNTRY]->(:COUNTRY).name` | `country` | keyword | |
-| `explain(asn).breakdown` | `reputation` | object | `{threatDensityScore, graphMetricsScore, historicalScore, prefixAgeScore}` + the reputation phrase. **Use `breakdown`/`explanation`, not the top-level `score`** — for ASNs the top-level `score` reflects only direct feed listing (often 0) while the actionable reputation is in `breakdown`. |
+| `asn.autNumAsName`, else `asn.caidaAsName` | `name` | keyword | The short network name, e.g. `TORSERVERS-NET`. |
+| `asn.orgName` | `org` | keyword | The operator, e.g. `Stiftung Erneuerbare Freiheit`. New in v1.3.0. |
+| `asn.caidaOrgCountry` | `country` | keyword | The country of the operator. |
+| `asn.reputationScore`, `asn.reputationCategory` | `reputation.{score,category}` | object | The graph's reputation for the whole network, e.g. 50 and `SUSPICIOUS`. It describes the network and not the address, so it does not feed the verdict. Before v1.3.0 this object had four `*Score` keys (§4.5). |
+
+### 5.4 Threat actors and ATT&CK techniques
+
+New in v1.3.0 (#85). For IPs and domains with the verdict `suspicious` or `known_bad`, one
+`whisper.context` call adds:
+
+| Field | Type | Notes |
+|---|---|---|
+| `threat_context.actors[]` | keyword[] | Actor names, e.g. `APT29`. At most 10. Rule 100508 fires on it. |
+| `threat_context.actor_ids[]` | keyword[] | The matching ids, e.g. `G0016`. |
+| `threat_context.techniques[]` | keyword[] | ATT&CK technique names. At most 25. |
+| `threat_context.technique_ids[]` | keyword[] | The matching ids, e.g. `T1003.002`. |
+
+> **An empty or missing actor list does not mean "no actor".** Attribution data is sparse: most
+> malicious indicators have no named actor in the graph. The object is left out when there is
+> nothing to show. Do not close or downgrade an alert because `threat_context` is absent.
+
+### 5.5 File hash, CVE, JA3 and URL
+
+New in v1.3.0 (#84). Each type makes **one** query, has its own small envelope next to the common
+fields (§4.2), and runs none of the DNS, WHOIS, network or threat-context lookups. The trigger paths
+are in §9 and the verdict gates in §6.
+
+| `type` | Whisper source | → `data.whisper.*` | Notes |
+|---|---|---|---|
+| `hash` | `CALL explain(<sha256>)` | `threat_feed.*`, `level`, `risk_score` | Coverage is `known-hash` or `no-data`. A hash the graph has never seen is `unknown` and never `known_good`. |
+| `cve` | `CALL explain(<cve id>)` and `CALL whisper.vulnPosture(…)` in one statement | `cve.{known_exploited, ransomware, epss, cvss}`, `level`, `tags[]` | `known_exploited`: the CVE is in the CISA known-exploited catalogue. `ransomware`: known use in ransomware campaigns. The tags are `known-exploited` and `ransomware`. |
+| `ja3` | `CALL explain('ja3:<md5>')` | `tls.{fingerprint, kind, family, label, category}` | `kind` is `ja3`. `family` is set for malware entries only, so a browser's name never raises rule 100506. |
+| `url` | `CALL whisper.assessUrl(<url>)` | `url.{path_level, host_level, path_coverage, host_coverage}`, `level` | **OPT-IN (`"url_lookup"`, §12).** Path and host are assessed separately, so a malicious file on a trusted host is visible: the path can read `CRITICAL` while the host reads `NONE`. |
 
 ---
 
 ## 6. `explain()` → verdict / level / rule-level
 
-> **In short:** Whisper's score is treated as *evidence*, never as the answer. The verdict comes
-> from *what kind* of feeds list the IOC (phishing feed ≠ Tor list ≠ top-sites list), and "no
-> data" always means `unknown` — never "safe". The verdict then sets the alert's severity.
+> **In short:** the score is *evidence*, never the answer. The verdict comes from what the graph says
+> it knows about the indicator (coverage), how severe that is (level), and what kind of lists it is
+> on (category). "No data" always means `unknown`, never "safe". The verdict then sets the alert's
+> severity.
 
-The Whisper score is **evidence**. The connector derives `data.whisper.verdict` from the
-`explain().level` enum **plus feed polarity plus coverage** — never from the score alone, and
-never by parsing the human `explanation` string (the enum and the explanation text can disagree,
-e.g. `level: HIGH` with explanation "Informational").
+The connector derives `data.whisper.verdict` from `explain().coverage`, the `level` enum, the
+category and polarity of each listing, and the node flags. It never uses the score alone and never
+parses the human `explanation` string.
 
-**Verdict derivation:**
+**IP and domain gates** (evaluated in order, first match wins):
 
-| Condition (evaluated in order — first match wins) | `verdict` |
-|---|---|
-| `available == false` **or** `explain().found == false` | `unknown` |
-| a positive trust signal (Popularity/Trust feeds only, `advisory == "allowlist-vouched"`, or `node.isWhitelist`) **AND** no confirmed-bad/threat evidence **AND** `level ∉ {HIGH, CRITICAL}` **AND** the engine assessed it (`level != UNKNOWN` and `coverage != no-data`, **#64**) | `known_good` |
-| a **confirmed-malicious node flag** (`isC2`, `isMalware`, `isPhishing`, `isBotnet`, `isExfilDestination`, `isOfacSanctioned`, `isStateActor`) — the node IS bad infrastructure (**#30**) — **OR** `level ∈ {HIGH, CRITICAL}` **and** ≥1 confirmed-bad feed category (C2, Malware, Phishing, Brute Force, Attack Sources, …) | `known_bad` |
-| `level ∈ {LOW, MEDIUM, HIGH, CRITICAL}`, or any threat category / weak bad node-flag short of confirmed-bad (`isThreat`, `isSpam`, `isBlacklist`, `isBruteforce`, `isScanner`, `isDga`, Tor/proxy/VPN context) | `suspicious` |
-| found, but only trust/neutral/no evidence and no score band | `unknown` |
-
-> **Trust never overrides threat.** The `known_good` gate now requires *no* confirmed-bad or
-> threat evidence and a non-severe level — so an allowlisted-but-compromised host (`isWhitelist`
-> + a phishing listing) correctly derives `known_bad`, not `known_good`.
->
-> **Coverage gate — implementation limitation.** The §4.1 envelope defines
-> `coverage.{granularity, shared_host, data_coverage}`. The REST `explain()` yields a scalar
-> `coverage` string, which fills `data_coverage` (#64); a row with `level UNKNOWN` or coverage
-> `no-data` is never `known_good` and falls through to `known_bad` (hard-bad flag), `suspicious`
-> (threat evidence) or `unknown`. `shared_host` is **not** available at REST (omitted, §2.4) and
-> **cannot gate the verdict**. The gate order above
-> is otherwise conservative (any threat signal blocks `known_good`); the one residual case is a
-> multi-tenant apex listed *only* in trust feeds, which derives `known_good` where a coverage
-> signal would have said `unknown`. Tracked as a post-MVP refinement (a `whisper.assess`
-> `host_class` probe) in §11.
-
-> **Coverage principle — no-data ≠ benign.** A `NONE`/clean result means "not listed at this
-> granularity", not "safe" — hence the found-but-no-evidence row resolves to `unknown`, never
-> `known_good`.
->
-> **"Listed in N feeds" is not itself bad.** Feed *polarity* comes from the category, and
-> reliability from the per-feed `weight` — `tranco` (weight 1) is good, `stamparm-ipsum`
-> (weight 1.2) is bad. Gate on category + weight, not raw feed count.
-
-**Rule level in `whisper_rules.xml`** — a base classifier at level 0 plus verdict-keyed children,
-mirroring `0490-virustotal_rules.xml` (VT uses level 12 for malicious, 3 for benign):
-
-```xml
-<group name="whisper,whisper_enrichment,">
-
-  <!-- Base classifier: level 0 = no alert, just tag the decoded event -->
-  <rule id="100500" level="0">
-    <decoded_as>json</decoded_as>
-    <field name="integration">custom-whisper</field>
-    <description>Whisper enrichment event</description>
-  </rule>
-
-  <rule id="100501" level="12">
-    <if_sid>100500</if_sid>
-    <field name="whisper.verdict" type="pcre2">^known_bad$</field>
-    <description>Whisper: $(whisper.ioc) is KNOWN BAD ($(whisper.level)) — $(whisper.tags)</description>
-  </rule>
-
-  <!-- Escalate a known_bad to level 14 when the graph level is CRITICAL -->
-  <rule id="100505" level="14">
-    <if_sid>100501</if_sid>
-    <field name="whisper.level" type="pcre2">^CRITICAL$</field>
-    <description>Whisper: $(whisper.ioc) is KNOWN BAD (CRITICAL)</description>
-  </rule>
-
-  <rule id="100502" level="7">
-    <if_sid>100500</if_sid>
-    <field name="whisper.verdict" type="pcre2">^suspicious$</field>
-    <description>Whisper: $(whisper.ioc) is SUSPICIOUS ($(whisper.level))</description>
-  </rule>
-
-  <rule id="100503" level="3">
-    <if_sid>100500</if_sid>
-    <field name="whisper.verdict" type="pcre2">^known_good$</field>
-    <description>Whisper: $(whisper.ioc) is known good</description>
-  </rule>
-
-  <rule id="100504" level="3">
-    <if_sid>100500</if_sid>
-    <field name="whisper.verdict" type="pcre2">^unknown$</field>
-    <description>Whisper: no graph data for $(whisper.ioc)</description>
-  </rule>
-
-  <!-- #32 opt-in: escalates a Cobalt Strike JARM INDEPENDENT of verdict (usually 'unknown') -->
-  <rule id="100506" level="12">
-    <if_sid>100500</if_sid>
-    <field name="whisper.tls.family" type="pcre2">^cobalt-strike-default$</field>
-    <description>Whisper: $(whisper.ioc) emits a Cobalt Strike default JARM fingerprint (possible C2)</description>
-  </rule>
-
-</group>
-```
-
-| `verdict` | rule level | rationale |
+| # | Condition | `verdict` |
 |---|---|---|
-| `known_bad` | 12; **14** when `level == CRITICAL` (rule 100505) | 12 = VT-malicious parity; 14 is a Whisper-specific escalation, not a VT precedent |
-| `suspicious` | 7 | analyst-review band |
-| `known_good` | 3 | low-noise informational |
-| `unknown` | 3 (set to 0 to suppress — a noise-policy call, §11 Q8) | informational |
-| — (TLS C2, rule 100506) | 12, **verdict-independent** | opt-in `tls.family == cobalt-strike-default`; fires even when the verdict is `unknown` (feeds miss it), §12 |
+| 1 | The scoring backend is unavailable, or the graph has no node for the indicator | `unknown` |
+| 2 | Coverage is `known-clean` and the level is below `HIGH` | `known_good` |
+| 3 | The node carries a hard-bad flag (C2, malware, phishing, botnet, exfiltration destination, OFAC sanctioned, state actor), **or** the level is `HIGH`/`CRITICAL` and at least one threat listing has a confirmed-bad category | `known_bad` |
+| 4 | Coverage is `malicious-evidenced` or `ambiguous`, **or** the level is `LOW` or above, **or** there is a live threat listing, **or** a bad node flag is set and coverage is not `listing-stopped` | `suspicious` |
+| 5 | Anything else | `unknown` |
 
-Two matching subtleties, both handled above:
+The confirmed-bad categories are `c2`, `malware-distribution`, `phishing`, `bruteforce`, `attacks`,
+`exfiltration`, `malicious-domains`, `infrastructure`, `state-actor`, `ofac-sanctions`,
+`sanctions-lists`, `scam`, `crypto-scam` and `consumer-scam`. A **threat listing** is one the graph
+marks `isThreat` and not `attributionOnly`: an attribution-only listing names the indicator in a
+report without accusing it.
 
-- **`<field>` matches by substring (osmatch), not exact.** The four verdict literals are mutually
-  non-substring today, but they are anchored with `type="pcre2">^…$` so a future verdict value —
-  or a stray `explanation` string — can never false-match.
+How to read the gates:
+
+- **Known-clean comes first.** The graph has already weighed the listings against its allowlists
+  when it answers `known-clean`. `8.8.8.8` appears on several threat lists, reads `INFO` and
+  `known-clean` with the advisory `allowlist-vouched`, and is `known_good`.
+- **A listing about one URL does not convict the host.** Sites such as `github.com` host files that
+  end up on malware lists. The graph marks these with the advisory `url-scoped-listing`. The feeds
+  stay in `threat_feed.*` as evidence, and the verdict for the host stays `known_good`. To see the
+  verdict for the exact path, turn on `url_lookup` (§12).
+- **No data is not benign.** `no-data`, `unassessed` and `listing-stopped` never reach `known_good`.
+- **A hit with weaker evidence is `suspicious`.** Spam sources, scanners and general blocklists stop at
+  gate 4 unless a confirmed-bad category or flag applies. Being a Tor exit, proxy or VPN is context
+  and not evidence on its own.
+
+**Gates for the other types:**
+
+| `type` | `known_bad` | `suspicious` | `known_good` | `unknown` |
+|---|---|---|---|---|
+| `hash` | Level `HIGH` or `CRITICAL` | Level `LOW` or `MEDIUM` | A known-good source lists it (NSRL) | Everything else, including `no-data` |
+| `cve` | Known to be exploited | Level `HIGH` or `CRITICAL` | never | Everything else |
+| `ja3` | never | Category `MALWARE` | never | Everything else |
+| `url` | Level `HIGH` or `CRITICAL` | Level `LOW` or `MEDIUM`, or coverage `malicious-evidenced` or `ambiguous` | The path itself is `known-clean` | Everything else, including a clean host with an unassessed path |
+
+For all four, an unavailable backend gives `unknown`. A JA3 value describes a client's TLS settings,
+and unrelated software can share it. That is why a JA3 match is a lead and never `known_bad`.
+
+**Rules in `whisper_rules.xml`.** A base classifier at level 0 plus children, mirroring
+`0490-virustotal_rules.xml` (VT uses level 12 for malicious, 3 for benign). The file itself is the
+reference: [`whisper_rules.xml`](../integrations/whisper/whisper_rules.xml).
+
+| Rule | Level | Fires on | Notes |
+|---|---|---|---|
+| `100500` | 0 | every enrichment event | Base classifier, no alert |
+| `100501` | 12 | `known_bad` | VT-malicious parity |
+| `100505` | 14 | `known_bad` with level `CRITICAL` | Whisper-specific escalation |
+| `100502` | 7 | `suspicious` | Analyst-review band |
+| `100503` | 3 | `known_good` | Informational |
+| `100504` | 3 | `unknown` | Text: "Whisper: no threat verdict for …". Up to v1.2.2 it said "no graph data", which was wrong for indicators the graph knows. Set to 0 to suppress (§11 Q8) |
+| `100506` | 7 | a named TLS family other than `unknown` | Refines `suspicious`, `known_good` and `unknown`; a `known_bad` IP keeps its own, higher alert. The family is in the text. The data comes from the opt-in `tls_fingerprint` (§12) or from a Suricata JA3 (§5.5). Was level 12 for the Cobalt Strike JARM only |
+| `100507` | 8 | a domain registered in the last 30 days (`whois.age_days` 0 to 29) | Refines `suspicious`, `known_good` and `unknown`. A domain with no date never raises it |
+| `100508` | 12 | a named threat actor (`threat_context.actors`) | Refines `suspicious` and `known_bad`; a `known_bad` with level `CRITICAL` keeps 100505 and its level 14. The actor is in the text |
+| `100509` | 0 | every enrichment of type `cve` | Classifier, no alert. CVEs do not use the verdict rules above |
+| `100550` | 12 | a CVE known to be exploited | |
+| `100551` | 3 | a CVE rated `HIGH` or `CRITICAL` without known exploitation | Other CVEs raise no Whisper alert |
+
+> **Rule 100506 had stopped matching.** It looked for the family `cobalt-strike-default`, a JARM
+> entry. The graph holds no JARM fingerprints any more, so the rule could not fire for anyone who had
+> enabled `tls_fingerprint`. From v1.3.0 it fires on any named family. It starts at level 7 because
+> unrelated servers can share a JA3S or JA4S value.
+
+Rules 100505 to 100508 hang off the verdict rules, so one of them fires **instead of** the verdict
+rule it refines and never next to it. The CVE rules have their own branch. To find every alert with a
+given verdict, filter on `data.whisper.verdict` and not on the rule id.
+
+Two matching subtleties, both handled in the file:
+
+- **`<field>` matches by substring (osmatch), not exact.** Values are anchored with
+  `type="pcre2">^…$`, so a future value can never false-match.
 - The field names carry **no `data.` prefix** (§2.2). Children omit `<decoded_as>` (only the base
-  rule 100500 needs it) — matching the in-tree VT/maltiverse rule pattern.
+  rule 100500 needs it), which matches the in-tree VT/maltiverse rule pattern.
 
 The `whisper_enrichment` group and rule-id range `100500+` (native rules stay below 100000) matter
-for feedback-loop prevention (§8).
+for feedback-loop prevention (§8). The new rules also carry a group of their own: `whisper_c2` (100506),
+`whisper_new_domain` (100507), `whisper_threat_actor` (100508), `whisper_known_exploited` (100550) and
+`whisper_vulnerability` (100551). Never use any `whisper…` group as a trigger.
 
 ---
 
@@ -708,19 +752,20 @@ duplicate; dedup keys on IOC identity (`dedup_key`, below).
 
 Carried over from the sister connector's determinism work and issue #1 AC #4–7:
 
-- **Category-specific directional builders.** One anchored query per category (§5.2), never a
-  broad undirected `MATCH (n)-[r]-(m)`. Each query already knows which end is the neighbour, so
-  no column-order direction reconstruction is needed.
+- **Directional builders with named relationship types.** One anchored query for outgoing records and
+  one for incoming records (§5.2), each with an explicit list of relationship types and a limit per
+  type. Never a broad undirected `MATCH (n)-[r]-(m)`. Each query already knows which end is the
+  neighbour, so no column-order direction reconstruction is needed.
 - **Correct edge direction.** `RESOLVES_TO` domain→IP; `ALIAS_OF` domain→CNAME; **`NAMESERVER_FOR`
   and `MAIL_FOR` read with `<-`** (neighbour→seed). Getting these backwards silently returns wrong
   data.
 - **Stable, human-readable keys.** `whois.registrar` vs `whois.previous_registrar`, `dns.mx` vs
   `dns.ns` — never raw Whisper edge names. When one node qualifies for two keys, resolve
-  deterministically (current-state wins; **query `registrar` before `previous_registrar`**;
-  dedup edges by `(source, target, type)` first-writer-wins).
+  deterministically (the current registrar wins over a previous one; dedup edges by
+  `(source, target, type)` first-writer-wins).
 - **No silent drops.** Whisper data the connector sees but does not map is summarised in
-  `unmapped_summary` (e.g. `"3 CT observations, 2 TLS fingerprints not mapped"`), never dropped
-  silently. (This *reverses* opencti's silent-drop default for unmappable STIX labels.)
+  `unmapped_summary`, never dropped silently. The same field says when the API held data back, such
+  as `contact data withheld (not in this plan)`. (This *reverses* opencti's silent-drop default for unmappable STIX labels.)
 - **Explicit truncation.** Every capped list emits both the displayed slice **and** a total:
   `links.inbound[]` + `links.inbound_total`, plus a top-level `truncated: true`. Because hub-domain
   `LINKS_TO` fan-out exceeds 1 M (exact `count()` errors), totals are **bounded counts**
@@ -769,15 +814,46 @@ the guard. An IP arriving via a "domain" path is still treated as an IP.
 | `ClientIP`, `OriginIP` | ip | Cloudflare WAF (0935 + 0999 rule 99902) |
 | `ip_address` | ip | macOS screen-sharing auth (0999 rules 99909/99910) |
 | `url` | url_host | **Host component of absolute URLs only** — nginx/apache access-log values are path-only (Q1 live evidence); squid-style absolute URLs carry a host |
-| `syscheck.sha256_after`, `syscheck.path` | hash / path | **`inactive`** — hash/path triggers out of MVP scope; present so the extractor emits the normative `unsupported-type` line (TC-22) |
+| `syscheck.sha256_after` | hash | File integrity alerts; the path is top-level, not under `data.`. Active from v1.3.0, needs the `syscheck` trigger group or a rule id (below) |
+| `vulnerability.cve` | cve | Vulnerability detection alerts, group `vulnerability-detector`. Skipped with `skip reason=cve-solved` when `vulnerability.status` is `Solved`. From v1.3.0 |
+| `tls.ja3.hash` | ja3 | Suricata eve TLS events, group `suricata`. From v1.3.0 |
+| `url` (again) | url | The full URL, **only with `extra_enrichments: ["url_lookup"]`**, in addition to the host lookup above. Absolute `http` and `https` URLs with a public host, up to 2,048 characters. User info, path parameters (`;jsessionid=`), query string and fragment are removed before sending. From v1.3.0 |
+| `syscheck.path` | path | **`inactive`** — file paths are not supported; present so the extractor emits the normative `unsupported-type` line (TC-22) |
 
 **`agent.ip` is deliberately NOT a trigger** (supersedes the starter table's row): it is present
 on every agent alert, so it would enrich a public-IP agent's own address on every alert (noise —
 the alert is not *about* the agent's IP) and make the `no-ioc` guard line unreachable. It remains
 available as asset/entity *context*. Resolved with #12 Q1.
 
-MVP triggers are **only** IPv4/IPv6/Domain (issue #1 §3.1). Hash/path rows are recorded but not
-extracted; email triggers remain out of scope.
+**Hash, CVE and JA3 lookups start only when you add their trigger group.** The connector sees an
+alert only if the `<integration>` block's filter matches it, so an existing install that watches
+`sshd` behaves as before. An install that already watches one of the groups below starts these lookups
+when it upgrades.
+
+| Type | Trigger group | Queries | Volume |
+|---|---|---|---|
+| `hash` | `syscheck` | 1 per distinct hash, per agent, per `dedup_ttl` | High on a busy manager: every added or changed file with a new hash is a lookup. Prefer a rule id such as `554` (file added) over the whole group |
+| `cve` | `vulnerability-detector` | 1 per distinct CVE, per agent, per `dedup_ttl` | Bursts after a scan or a feed update |
+| `ja3` | `suricata` | 1 per distinct JA3, per agent, per `dedup_ttl` | Low: clients share few values. The group also carries IPs and domains, which cost more |
+
+How to narrow the filter, with the config to copy, is in
+[installation.md](installation.md#adding-file-hashes-cves-and-ja3). Email triggers remain out of
+scope.
+
+### 9.1 What each type sends to Whisper
+
+| Type | Sent to `graph.whisper.online` | Not sent |
+|---|---|---|
+| `ipv4`, `ipv6` | The public IP address | Private, reserved and TEST-NET addresses |
+| `domain` | The domain name. With `"variants"`, also look-alike names generated from it | |
+| `hash` | The SHA-256 of the file | The file, its name and its path |
+| `cve` | The CVE id | The package, its version and the host |
+| `ja3` | The JA3 hash, as `ja3:<md5>` | The addresses and server name of the connection |
+| `url` (opt-in) | Scheme, host, port and path | User info, path parameters, query string and fragment |
+
+No type sends the alert, the log line, the agent name or the agent id. Each request also carries the
+connector's version in the `User-Agent` header, and your API key if one is set. A URL path can itself
+hold a secret, such as a reset token. That is why `url_lookup` is off by default.
 
 ---
 
@@ -799,8 +875,8 @@ matching (detection, not enrichment):
 
 ### 10.2 Other post-MVP items
 
-Dashboard "enrich this" plugin (Pattern D); ASN/URL/hash/email triggers (as graph coverage
-allows); historical-alert backfill (indexer-side reader); optional upstream to `wazuh/integrations`.
+Dashboard "enrich this" plugin (Pattern D); ASN and email triggers (as graph coverage allows);
+historical-alert backfill (indexer-side reader); optional upstream to `wazuh/integrations`.
 
 ---
 
@@ -826,9 +902,9 @@ are settled type/noise-policy calls or items deferred post-MVP, noted inline on 
 5. ~~**Feed polarity map.**~~ **Resolved (#14, 2026-07-06):** a static `feedId → category` map
    (43 feeds from the live graph) + prefix fallback for per-variant slugs ships in the connector
    (`FEED_CATEGORIES`), with trust / confirmed-bad / suspicious category sets driving §6.
-   *(New residual, promoted from the §6 coverage note): the REST `explain()` has no `shared_host`
-   signal (its scalar `coverage` only gates `no-data`, #64), so a multi-tenant apex listed only in trust feeds can derive `known_good`; a post-MVP
-   `whisper.assess` `host_class` probe would restore the shared-host gate.)*
+   **Superseded in v1.3.0 (#80):** the table is gone. Category and polarity come from
+   `explain().sources[]`, and the `url-scoped-listing` advisory covers sites that host many users'
+   files.
 6. **`owner` / `business_unit` (IP).** Issue #1 §3.5 lists these, but there is **no Whisper graph
    source** for them — they are asset-inventory (Wazuh-side) data. Either wire them from an asset
    list or mark them deferred. (`tags[]` **is** derivable from Whisper flags/categories and is
@@ -850,26 +926,61 @@ are settled type/noise-policy calls or items deferred post-MVP, noted inline on 
 
 ## 12. Opt-in Tier-2 enrichments (Milestone 2 / #32)
 
-Heavier or narrow-coverage graph pivots that are **OFF by default** and enabled individually via
-`<options>.extra_enrichments` (a JSON list) or `WHISPER_EXTRA_ENRICHMENTS` (comma-separated). An
-unknown name is silently ignored (a typo disables, never errors). Enable example:
+Lookups that cost extra queries, send more, or cover few indicators. They are **OFF by default** and
+enabled one by one via `<options>.extra_enrichments` (a JSON list) or `WHISPER_EXTRA_ENRICHMENTS`
+(comma-separated). An unknown name is silently ignored (a typo disables, never errors). Enable
+example:
 
 ```xml
 <integration>
   <name>custom-whisper</name>
   <group>sshd</group>
   <alert_format>json</alert_format>
-  <options>{"extra_enrichments":["tls_fingerprint"]}</options>
+  <options>{"extra_enrichments":["tls_fingerprint","links"]}</options>
 </integration>
 ```
 
-**Shipped features:**
+| key | adds | extra queries | notes |
+|---|---|---|---|
+| `tls_fingerprint` | `tls.{fingerprint,kind,family,category,cluster_size,count}` (IPv4) | 1 per IP | `(ip)-[:EMITS_TLS_FINGERPRINT]->(:TLS_FINGERPRINT)`. JA3S and JA4S values. A named family raises rule 100506 (level 7) |
+| `links` | `links.{inbound,outbound,…}` (domain) | 5 per domain | On by default before v1.3.0 |
+| `variants` | `variants[]` (domain) | 1 per domain | On by default before v1.3.0. Sends the generated look-alike names |
+| `url_lookup` | a `url` enrichment for alerts with an absolute `data.url` | 1 per URL | Sends the URL path to Whisper (§9.1) |
 
-| key | fields | notes |
+### 12.1 Query budget
+
+What one indicator costs with the defaults. Every query is accepted without a key.
+
+| Type | Queries | |
 |---|---|---|
-| `tls_fingerprint` | `tls.{fingerprint,kind,family,cluster_size,count}` (IPv4) | `(ip)-[:EMITS_TLS_FINGERPRINT]->(:TLS_FINGERPRINT)`. 100 % of edges are `cobalt-strike-default` JARM; ~97 % of emitters read clean in feeds → **catches C2 the feeds miss**. Emitted only when the edge exists (frozen, sparse catalog — absence never rendered). Escalated by rule 100506 (level 12, verdict-independent). |
+| `domain` | at most 6 | verdict, node flags, WHOIS history, outgoing records, incoming records, and threat context only for `suspicious` or `known_bad` |
+| `ipv4`, `ipv6` | at most 4 | verdict, node flags and location, network, and threat context only for `suspicious` or `known_bad` |
+| `hash`, `cve`, `ja3`, `url` | 1 | |
 
-**Evaluated and dropped (grounded live 2026-07-12 — data would mislead, not help):**
+Without a key the graph allows **100 queries an hour, 500 a day, one at a time**. That is about 20
+clean or 16 malicious domains an hour, or 33 clean or 25 malicious IPs. A free key allows 2,000 an
+hour and 20,000 a day. When the limit is reached the graph answers 429. The connector writes one line
+to `integrations.log`, even with debug off, and stops that run. Without a key the line also names the
+limits and where to get a free key:
+
+```text
+whisper: error class=rate-limit detail=HTTP 429 from the Whisper API: …; without an API key the limit is 100 queries an hour and 500 a day; a free key raises it: https://console.whisper.security/api-keys
+```
+
+If the limit runs out after the verdict query, the alert is still sent with the verdict, and
+`unmapped_summary` names the part that is missing.
+
+### 12.2 The TLS fingerprint catalogue
+
+On 2026-12-22 the graph held 2,846 `EMITS_TLS_FINGERPRINT` edges, all JA3S and JA4S. By family:
+`unknown` 1,234 addresses, `win.formbook` 696, `win.remcos` 23, `Gomorrah` 23, and smaller ones such
+as `win.pure_rat` and `win.bianlian`. It held no JARM fingerprints. A JA3S or JA4S value describes
+how a server answers a TLS handshake. Unrelated servers with the same software and settings share it,
+so a match is a lead to follow and not proof.
+
+### 12.3 Evaluated and dropped
+
+Grounded live 2026-07-12. This data would mislead, not help:
 
 - **CNAME chain depth** — the graph *flattens* chains (apex → all members), so `ALIAS_OF*1..5` reports depth 1 for a true depth-3 chain; the existing 1-hop `dns.cname` already has the member set; depth *anti-correlates* with threat (deepest chains are major-CDN banks).
 - **CT observations** — `CT_OBSERVATION` is a stale ~21 h snapshot (8 k nodes); **0 hits** on every established domain; 0/500 sampled were threats; absence maximally ambiguous.
@@ -884,42 +995,69 @@ per-alert fields.
 
 ## 13. On-demand investigations — `whisper-investigate` (Milestone 2 / #33)
 
-The per-alert connector answers "is this IOC bad, briefly?" The heavy Whisper **workflows**
-(the 81-step `indicator` Threat Investigation, `attack-surface`, `typosquat`,
-`subdomain-takeover`, …) answer "tell me everything and why" — too expensive to run per alert,
-so they are exposed as an **analyst-triggered CLI**, `whisper-investigate`, installed alongside
-the connector in `/var/ossec/integrations/`.
+The per-alert connector answers "is this IOC bad, briefly?" A Whisper **investigation** answers "tell
+me everything and why". It is too expensive to run per alert, so it is an **analyst-triggered CLI**,
+`whisper-investigate`, installed alongside the connector in `/var/ossec/integrations/`. It needs an
+API key.
 
 ```sh
-whisper-investigate theblackservicenetwork.com                 # default: indicator, Markdown
-whisper-investigate 185.220.101.1 --workflow attack-surface    # a different workflow
-whisper-investigate evil.example --format json --out r.json    # machine-readable
+whisper-investigate evil.example                                       # default: indicator, Markdown
+whisper-investigate 185.220.101.1                                      # an IP works too
+whisper-investigate evil.example --workflow attack-surface             # a different investigation
+whisper-investigate AS60729 --workflow bgp-hijack-exposure             # one that takes an ASN
+whisper-investigate evil.example --format json --out r.json            # machine-readable
 ```
 
-**Transport — the load-bearing finding (verified live 2026-07-14).** Workflows are **NOT** on
-the REST `/api/query` surface (`POST /api/workflows/{slug}/run` → 404; that host serves only
-Cypher). They run **only via the MCP server** (`mcp.whisper.security`) over **MCP
-Streamable-HTTP JSON-RPC**. The CLI implements a minimal stdlib MCP client:
-`initialize` → `notifications/initialized` → `tools/call run_workflow`, authed with the same
-`X-API-Key` header as the connector, echoing the `Mcp-Session-Id`, and handling a response that
-is **either** `application/json` **or** `text/event-stream` (SSE). It is **synchronous** — one
-blocking call returns the full report (`indicator` ≈ 13–23 s, ~40–130 KB). Shared HTTP/TLS/auth
-lives in `whisper_client.py` (the WAF-safe User-Agent, CA-bundle resolution, retry taxonomy),
-imported by both the connector and the CLI so it can never drift.
+**Transport.** Investigations are not on the REST `/api/query` surface. They are **named tools** on
+the MCP server (`mcp.whisper.security`), called over MCP Streamable HTTP. The CLI is a minimal stdlib
+MCP client: `initialize`, then `notifications/initialized`, then `tools/call` with the tool's name and
+one argument. It sends the key in the same `X-API-Key` header as the connector, echoes the
+`Mcp-Session-Id`, and reads a response that is **either** `application/json` **or**
+`text/event-stream`. The call is synchronous: it returns the whole report. The shared HTTP, TLS and
+auth code lives in `whisper_client.py`, which the connector and the CLI both import.
 
-**Report.** Rendered from `results[0].derived` (already normalized by the workflow orchestrator):
-an optional `verdict {score, level, factors[]}`, a `summary[]` of ranked facts (severity
-`error`/`warning`/`info`), `details[]` sections sorted by `(group, order)` whose `views[]` are
-dispatched by `kind` (`stats` / `coverage` / `findings` / `table`; unknown kinds dumped
-defensively so a new kind never crashes the renderer), and an `evidence[]` citation store with
-the exact Cypher. A `--format json` emits `derived` verbatim. **Absence is a gap, not a verdict:**
-the Coverage line surfaces empty/skipped steps — no-data is never rendered as "clean".
+> Up to v1.2.2 the CLI called one tool named `run_workflow`. The server no longer has it, so every
+> investigation failed with `Unknown tool`. From v1.3.0 each slug calls its own tool.
+
+**Slugs.** The `--workflow` names are unchanged:
+
+| `--workflow` | MCP tool | Argument | Takes |
+|---|---|---|---|
+| `indicator` (default) | `investigate_indicator` | `indicator` | domain, IP, ASN, prefix |
+| `indicator-enrichment` | `get_threat_context` | `indicator` | domain, IP |
+| `attack-surface` | `map_attack_surface` | `domain` | domain |
+| `typosquat` | `find_typosquats` | `domain` | domain |
+| `subdomain-takeover` | `find_subdomain_takeovers` | `domain` | domain |
+| `bgp-hijack-exposure` | `check_bgp_hijack_exposure` | `asn` | ASN |
+| `build-takedown-evidence-package` | `build_takedown_package` | `domain` | domain |
+| `infrastructure-mapping` | `map_infrastructure` | `target` | domain, IP, ASN, prefix |
+| `supply-chain` | `map_supply_chain` | `domain` | domain |
+| `nameserver-hijack-dns-consistency` | `audit_dns_delegation` | `domain` | domain |
+| `route-health` | `check_route_health` | `target` | ASN, prefix |
+
+An ASN can be written `AS60729` or `60729`. The CLI refuses an unknown slug, or an indicator the tool
+does not take, before it calls the server, and says what is valid.
+
+**Report.** The Markdown report is the server's own, followed by two sections from the CLI:
+
+- **Coverage** says how many steps returned data and how many were empty, truncated, failed or
+  skipped, and whether the investigation is incomplete. **Absence is a gap, not a verdict:** no data is
+  never shown as "clean".
+- **Truncations** lists what the server left out of the report.
+
+`indicator-enrichment` has no server-side report. The CLI prints the feeds, actors, techniques, tags
+and signals it returns. The note on actors in §5.4 applies there too.
+
+`--format json` prints the server's result object, plus `ioc`, `workflow` and `tool`. For the
+investigations it holds `markdown`, `coverage`, `complete` and `steps`, plus `truncations` when something
+was left out and `summary` where the server writes one (today only for `indicator`). The `derived` block of earlier versions is gone, so scripts that read it need a change.
 
 **Config / auth.** `--api-key` (flag-first for a CLI) → `$WHISPER_API_KEY` → the key file;
-`--mcp-url` / `$WHISPER_MCP_URL` overrides the server; `--timeout` (default 90 s). Exit codes: 0
-ok · 2 bad args · 3 unrecognizable IOC · 8 auth · 1 other. IOC detection reuses the connector's
-`parse_ip`/`classify_domain` but **not** the `is_global` guard — an analyst may investigate a
-private address on purpose.
+`--mcp-url` / `$WHISPER_MCP_URL` overrides the server and must be HTTPS; `--timeout` (default 90 s).
+Exit codes: 0 ok · 1 other failure · 2 bad arguments or unknown slug · 3 unrecognizable indicator, or
+one the tool does not take · 8 no key, or the key was refused. IOC detection reuses the connector's
+`parse_ip`/`classify_domain` but **not** the `is_global` guard: an analyst may investigate a private
+address on purpose.
 
 ## 14. Log source — agent activity → Wazuh (keyed tier, #35)
 
@@ -1009,7 +1147,8 @@ analysisd would index a JSON `null` as the literal string `"null"`).
 ### 14.5 Rules & the loop guard
 
 `whisper_agent_rules.xml`, ids **100510–100549**, group `whisper,whisper_agent_activity,`
-(disjoint from the enrichment `whisper_enrichment` group and its 100500–100509 band). Base
+(disjoint from the enrichment `whisper_enrichment` group and its 100500–100509 and 100550–100559
+bands). Base
 **100510** (level 0): `decoded_as json` + `integration ^whisper-logs$`. Children key on
 `whisper_agent.kind`/`decision` (no `data.` prefix, pcre2-anchored): **100511** dns
 `decision=refused` → level 6 (policy block); **100512** dns `decision=allow` → level 3 (info;
@@ -1035,6 +1174,12 @@ it resolves at runtime only.
 
 ## Change log / provenance
 
+- **v1.11 (2026-12-23):** #73, #79 to #85, shipped in v1.3.0. `schema_version` is `1.1` (changed fields
+  in §4.5). Verdict gates read the graph's coverage and per-listing categories (§6); the static feed
+  table is gone. New `hash`, `cve`, `ja3` and `url` types (§5.5), `threat_context` (§5.4) and domain
+  age (§5.2). Network data comes from the announced prefix, within the keyless query depth (§5.1).
+  Links and variants are opt-in and the query budget is stated (§12). Rules 100507 to 100509, 100550
+  and 100551 are new and 100506 is rewritten (§6). §13 describes the named MCP tools.
 - **v1.10 (2026-11-12):** #64 — `explain()` now YIELDs `coverage`; the connector carries it in
   `data.whisper.coverage.data_coverage` (§4.2). `level` gains `UNKNOWN`. The §6 `known_good`
   gate excludes `level == UNKNOWN` and coverage `no-data`; the limitation note narrows to

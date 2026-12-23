@@ -1,0 +1,1143 @@
+{
+ "recorded": "2026-12-23",
+ "runs": {
+  "ipv4": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "8.8.8.8"
+    },
+    "rows": [
+     {
+      "indicator": "8.8.8.8",
+      "type": "ip",
+      "available": true,
+      "found": true,
+      "verdictScore": 0.0,
+      "level": "INFO",
+      "sources": [
+       {
+        "feedId": "circl-osint",
+        "category": "blacklists",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 1.0,
+        "firstSeen": "2026-11-03T18:24:00.150124036Z",
+        "lastSeen": "2026-11-03T18:24:00.301973433Z",
+        "liveness": "LIVE",
+        "listingClass": "threat"
+       },
+       {
+        "feedId": "hagezi-doh",
+        "category": "encrypted-dns",
+        "isThreat": false,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 0.8,
+        "firstSeen": "2026-08-26T14:50:03.184Z",
+        "lastSeen": "2026-12-22T17:50:03.510784796Z",
+        "liveness": "LIVE",
+        "listingClass": "non-threat"
+       },
+       {
+        "feedId": "maltrail-static-malware-apt-lazarus-ip",
+        "category": "c2",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.18000000000000002,
+        "firstSeen": "2026-11-15T06:24:31.604747551Z",
+        "lastSeen": "2026-12-22T05:42:33.235Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "abuse-ch-threatfox-domain-ip",
+        "category": "c2",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.15000000000000002,
+        "firstSeen": "2026-11-08T12:14:41.782550510Z",
+        "lastSeen": "2026-12-22T07:49:37.178Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "hagezi-tif-full-ip",
+        "category": "malware-distribution",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.15000000000000002,
+        "firstSeen": "2026-11-13T11:51:25.219546201Z",
+        "lastSeen": "2026-12-22T16:27:03.753Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "maltrail-static-malware-asyncrat-ip",
+        "category": "c2",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.15000000000000002,
+        "firstSeen": "2026-11-10T09:11:13.574944755Z",
+        "lastSeen": "2026-12-22T08:05:38.646Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "maltrail-static-malware-cobaltstrike-2-ip",
+        "category": "c2",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.15000000000000002,
+        "firstSeen": "2026-11-15T06:25:38.019478414Z",
+        "lastSeen": "2026-12-22T05:43:41.591Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "phishdestroy-destroylist-ip",
+        "category": "phishing",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.15000000000000002,
+        "firstSeen": "2026-11-12T08:21:21.039680377Z",
+        "lastSeen": "2026-12-22T19:46:47.712Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "metamask-eth-phishing-detect-ip",
+        "category": "phishing",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13999999999999999,
+        "firstSeen": "2026-11-12T08:27:49.308352334Z",
+        "lastSeen": "2026-12-22T19:16:49.407Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "phishing-army-ip",
+        "category": "phishing",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13999999999999999,
+        "firstSeen": "2026-11-15T06:45:43.125236638Z",
+        "lastSeen": "2026-12-22T06:28:52.909Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "phishing-database-domains-ip",
+        "category": "phishing",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13999999999999999,
+        "firstSeen": "2026-11-12T14:41:35.502198682Z",
+        "lastSeen": "2026-12-22T09:00:45.454Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "cert-pl-domains-ip",
+        "category": "malicious-domains",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13,
+        "firstSeen": "2026-11-12T14:05:04.688400017Z",
+        "lastSeen": "2026-12-22T08:20:21.456Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "shadowwhisperer-malware-domains-ip",
+        "category": "malware-distribution",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13,
+        "firstSeen": "2026-11-08T09:46:28.153966248Z",
+        "lastSeen": "2026-12-22T18:58:43.191Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "tw-165-suspended-ip",
+        "category": "consumer-scam",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13,
+        "firstSeen": "2026-11-17T02:35:21.711546225Z",
+        "lastSeen": "2026-12-03T08:22:42.170Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "usom-urls-ip",
+        "category": "phishing",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.13,
+        "firstSeen": "2026-11-15T07:09:28.077328841Z",
+        "lastSeen": "2026-12-22T07:12:32.392Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "romainmarcoux-malicious-aa-ip",
+        "category": "blacklists",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.1,
+        "firstSeen": "2026-11-10T08:22:36.394629282Z",
+        "lastSeen": "2026-12-22T07:58:47.181Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "romainmarcoux-malicious-ab-ip",
+        "category": "blacklists",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.1,
+        "firstSeen": "2026-11-10T00:12:21.949645761Z",
+        "lastSeen": "2026-12-22T08:10:00.061Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "scamsniffer-blacklist-ip",
+        "category": "crypto-scam",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.1,
+        "firstSeen": "2026-11-12T14:17:23.788909467Z",
+        "lastSeen": "2026-12-22T08:27:09.652Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "maltrail-static-suspicious-dynamic-domain-ip",
+        "category": "reputation",
+        "isThreat": false,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.09000000000000001,
+        "firstSeen": "2026-11-09T18:45:22.829318808Z",
+        "lastSeen": "2026-12-22T07:51:19.431Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "hagezi-dyndns-ip",
+        "category": "reputation",
+        "isThreat": false,
+        "isPopularity": false,
+        "attributionOnly": true,
+        "weight": 0.08000000000000002,
+        "firstSeen": "2026-11-15T06:22:16.704681929Z",
+        "lastSeen": "2026-12-22T05:39:29.247Z",
+        "liveness": "LIVE",
+        "listingClass": "attribution-only"
+       },
+       {
+        "feedId": "firehol-level3",
+        "category": "blacklists",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 0.8,
+        "firstSeen": "2026-10-15T13:45:02Z",
+        "lastSeen": "2026-10-24T20:04:01Z",
+        "liveness": "DEAD",
+        "listingClass": "threat"
+       }
+      ],
+      "advisory": "allowlist-vouched",
+      "coverage": "known-clean",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "anycast-geo"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (n:IPV4 {name: $v}) OPTIONAL MATCH (n)-[:LOCATED_IN]->(city:CITY) OPTIONAL MATCH (n)-[:HAS_COUNTRY]->(c:COUNTRY) RETURN n.isThreat AS isThreat, n.isC2 AS isC2, n.isMalware AS isMalware, n.isPhishing AS isPhishing, n.isBotnet AS isBotnet, n.isBruteforce AS isBruteforce, n.isScanner AS isScanner, n.isSpam AS isSpam, n.isBlacklist AS isBlacklist, n.isDga AS isDga, n.isExfilDestination AS isExfilDestination, n.isOfacSanctioned AS isOfacSanctioned, n.isStateActor AS isStateActor, n.isTor AS isTor, n.isProxy AS isProxy, n.isVpn AS isVpn, n.isAnonymizer AS isAnonymizer, n.isReputation AS isReputation, n.isWhitelist AS isWhitelist, city.displayName AS city, c.name AS country LIMIT 1",
+    "params": {
+     "v": "8.8.8.8"
+    },
+    "rows": [
+     {
+      "isThreat": false,
+      "isC2": false,
+      "isMalware": false,
+      "isPhishing": false,
+      "isBotnet": false,
+      "isBruteforce": false,
+      "isScanner": false,
+      "isSpam": false,
+      "isBlacklist": false,
+      "isDga": false,
+      "isExfilDestination": false,
+      "isOfacSanctioned": false,
+      "isStateActor": false,
+      "isTor": false,
+      "isProxy": false,
+      "isVpn": false,
+      "isAnonymizer": false,
+      "isReputation": true,
+      "isWhitelist": false,
+      "city": "Mountain View, US",
+      "country": "US"
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "anycast-geo"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (ip:IPV4 {name: $v})-[:ANNOUNCED_BY]->(p:ANNOUNCED_PREFIX)<-[:ROUTES]-(a:ASN) RETURN p.name AS prefix, a.name AS asn, coalesce(a.autNumAsName, a.caidaAsName) AS asn_name, a.orgName AS asn_org, a.caidaOrgCountry AS asn_country, a.reputationScore AS asn_reputation_score, a.reputationCategory AS asn_reputation_category, p.threatLevel AS prefix_threat_level, p.threatScore AS prefix_threat_score, p.isThreat AS prefix_is_threat, p.threatNeighborCount AS prefix_threat_neighbors LIMIT 1",
+    "params": {
+     "v": "8.8.8.8"
+    },
+    "rows": [
+     {
+      "prefix": "8.8.8.0/24",
+      "asn": "AS15169",
+      "asn_name": "GOOGLE",
+      "asn_org": "Google LLC",
+      "asn_country": "US",
+      "asn_reputation_score": 64.99999999999999,
+      "asn_reputation_category": "NEUTRAL",
+      "prefix_threat_level": "NONE",
+      "prefix_threat_score": 0.0,
+      "prefix_is_threat": false,
+      "prefix_threat_neighbors": 0
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "ipv6": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "2606:4700:4700::1111"
+    },
+    "rows": [
+     {
+      "indicator": "2606:4700:4700::1111",
+      "type": "ip",
+      "available": true,
+      "found": false,
+      "verdictScore": 0.0,
+      "level": "UNKNOWN",
+      "sources": null,
+      "advisory": null,
+      "coverage": "no-data",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "anycast-geo"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (n:IPV6 {name: $v}) OPTIONAL MATCH (n)-[:LOCATED_IN]->(city:CITY) RETURN n.isThreat AS isThreat, n.isC2 AS isC2, n.isMalware AS isMalware, n.isPhishing AS isPhishing, n.isBotnet AS isBotnet, n.isBruteforce AS isBruteforce, n.isScanner AS isScanner, n.isSpam AS isSpam, n.isBlacklist AS isBlacklist, n.isDga AS isDga, n.isExfilDestination AS isExfilDestination, n.isOfacSanctioned AS isOfacSanctioned, n.isStateActor AS isStateActor, n.isTor AS isTor, n.isProxy AS isProxy, n.isVpn AS isVpn, n.isAnonymizer AS isAnonymizer, n.isReputation AS isReputation, n.isWhitelist AS isWhitelist, city.displayName AS city LIMIT 1",
+    "params": {
+     "v": "2606:4700:4700::1111"
+    },
+    "rows": [
+     {
+      "isThreat": false,
+      "isC2": false,
+      "isMalware": false,
+      "isPhishing": false,
+      "isBotnet": false,
+      "isBruteforce": false,
+      "isScanner": false,
+      "isSpam": false,
+      "isBlacklist": false,
+      "isDga": false,
+      "isExfilDestination": false,
+      "isOfacSanctioned": false,
+      "isStateActor": false,
+      "isTor": false,
+      "isProxy": false,
+      "isVpn": false,
+      "isAnonymizer": false,
+      "isReputation": false,
+      "isWhitelist": false,
+      "city": "Montreal, CA"
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "anycast-geo"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (ip:IPV6 {name: $v})-[:ANNOUNCED_BY]->(p:ANNOUNCED_PREFIX)<-[:ROUTES]-(a:ASN) RETURN p.name AS prefix, a.name AS asn, coalesce(a.autNumAsName, a.caidaAsName) AS asn_name, a.orgName AS asn_org, a.caidaOrgCountry AS asn_country, a.reputationScore AS asn_reputation_score, a.reputationCategory AS asn_reputation_category, p.threatLevel AS prefix_threat_level, p.threatScore AS prefix_threat_score, p.isThreat AS prefix_is_threat, p.threatNeighborCount AS prefix_threat_neighbors LIMIT 1",
+    "params": {
+     "v": "2606:4700:4700::1111"
+    },
+    "rows": [
+     {
+      "prefix": "2606:4700:4700::/48",
+      "asn": "AS13335",
+      "asn_name": "CLOUDFLARENET-AS",
+      "asn_org": "Cloudflare, Inc.",
+      "asn_country": "US",
+      "asn_reputation_score": 64.99999999999999,
+      "asn_reputation_category": "NEUTRAL",
+      "prefix_threat_level": "NONE",
+      "prefix_threat_score": 0.0,
+      "prefix_is_threat": false,
+      "prefix_threat_neighbors": 0
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "domain": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "github.com"
+    },
+    "rows": [
+     {
+      "indicator": "github.com",
+      "type": "domain",
+      "available": true,
+      "found": true,
+      "verdictScore": 0.0,
+      "level": "NONE",
+      "sources": [
+       {
+        "feedId": "abuse-ch-threatfox-url",
+        "category": "c2",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 1.5,
+        "firstSeen": "2026-08-26T14:44:47.594066939Z",
+        "lastSeen": "2026-12-22T23:29:01.095570080Z",
+        "liveness": "LIVE",
+        "listingClass": "threat"
+       },
+       {
+        "feedId": "abuse-ch-urlhaus",
+        "category": "malware-distribution",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 1.5,
+        "firstSeen": "2026-08-26T14:45:23.314421495Z",
+        "lastSeen": "2026-12-23T00:03:55.078820361Z",
+        "liveness": "LIVE",
+        "listingClass": "threat"
+       },
+       {
+        "feedId": "tweetfeed-month",
+        "category": "blacklists",
+        "isThreat": true,
+        "isPopularity": false,
+        "attributionOnly": false,
+        "weight": 0.9,
+        "firstSeen": "2026-08-26T14:49:17.017200576Z",
+        "lastSeen": "2026-12-22T18:27:05.312597395Z",
+        "liveness": "LIVE",
+        "listingClass": "threat"
+       },
+       {
+        "feedId": "cloudflare-radar-top1m",
+        "category": "popularity",
+        "isThreat": false,
+        "isPopularity": true,
+        "attributionOnly": false,
+        "weight": -1.0,
+        "firstSeen": "2026-08-26T14:45:24.611047608Z",
+        "lastSeen": "2026-12-21T16:16:12.702711725Z",
+        "liveness": "LIVE",
+        "listingClass": "non-threat"
+       },
+       {
+        "feedId": "tranco-top1m",
+        "category": "popularity",
+        "isThreat": false,
+        "isPopularity": true,
+        "attributionOnly": false,
+        "weight": -1.0,
+        "firstSeen": "2026-08-26T14:45:24.703131637Z",
+        "lastSeen": "2026-12-22T17:45:11.876606835Z",
+        "liveness": "LIVE",
+        "listingClass": "non-threat"
+       }
+      ],
+      "advisory": "url-scoped-listing",
+      "coverage": "known-clean",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "explain-listed-in-divergence"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (n:HOSTNAME {name: $v}) RETURN n.isThreat AS isThreat, n.isC2 AS isC2, n.isMalware AS isMalware, n.isPhishing AS isPhishing, n.isBotnet AS isBotnet, n.isBruteforce AS isBruteforce, n.isScanner AS isScanner, n.isSpam AS isSpam, n.isBlacklist AS isBlacklist, n.isDga AS isDga, n.isExfilDestination AS isExfilDestination, n.isOfacSanctioned AS isOfacSanctioned, n.isStateActor AS isStateActor, n.isTor AS isTor, n.isProxy AS isProxy, n.isVpn AS isVpn, n.isAnonymizer AS isAnonymizer, n.isReputation AS isReputation, n.isWhitelist AS isWhitelist LIMIT 1",
+    "params": {
+     "v": "github.com"
+    },
+    "rows": [
+     {
+      "isThreat": false,
+      "isC2": false,
+      "isMalware": false,
+      "isPhishing": false,
+      "isBotnet": false,
+      "isBruteforce": false,
+      "isScanner": false,
+      "isSpam": false,
+      "isBlacklist": false,
+      "isDga": false,
+      "isExfilDestination": false,
+      "isOfacSanctioned": false,
+      "isStateActor": false,
+      "isTor": false,
+      "isProxy": false,
+      "isVpn": false,
+      "isAnonymizer": false,
+      "isReputation": false,
+      "isWhitelist": false
+     }
+    ],
+    "advisories": []
+   },
+   {
+    "query": "CALL whisper.history.whois($v) YIELD queryTime, createDate, registrar RETURN queryTime, createDate, registrar ORDER BY queryTime DESC LIMIT 1",
+    "params": {
+     "v": "github.com"
+    },
+    "rows": [
+     {
+      "queryTime": "2026-11-13 21:03:43",
+      "createDate": "2007-10-09",
+      "registrar": "Markmonitor Inc."
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "whois-create-date-corrected"
+     },
+     {
+      "kind": "whois-history-stale"
+     },
+     {
+      "kind": "whois-history-as-of"
+     },
+     {
+      "kind": "contact-data-withheld"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (d:HOSTNAME {name: $v})-[r:RESOLVES_TO|ALIAS_OF|HAS_REGISTRAR|PREV_REGISTRAR|SPF_INCLUDE|SPF_A|SPF_MX|SPF_IP|SPF_EXISTS|SPF_REDIRECT]->(m) RETURN type(r) AS rel, labels(m)[0] AS label, m.name AS name, m.registrarName AS registrar LIMIT 26 PER TYPE(r)",
+    "params": {
+     "v": "github.com"
+    },
+    "rows": [
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "192.30.252.0/22",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "167.89.101.192/28",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "192.254.112.98/31",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "_netblocks.google.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "_netblocks2.google.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "_netblocks3.google.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "mktomail.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "spf.protection.outlook.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "_spf.salesforce.com",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "mail.zendesk.com",
+      "registrar": null
+     },
+     {
+      "rel": "HAS_REGISTRAR",
+      "label": "REGISTRAR",
+      "name": "iana:292",
+      "registrar": "MarkMonitor Inc."
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "servers.mcsv.net",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_INCLUDE",
+      "label": "HOSTNAME",
+      "name": "sendgrid.net",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "140.82.112.4",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "140.82.114.4",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "140.82.121.3",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "140.82.121.4",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "166.78.69.169",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "166.78.69.170",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "166.78.71.131",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "167.89.101.2",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "192.254.112.60",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "192.254.113.10",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "192.254.113.101",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "192.254.114.176",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "20.205.243.166",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "4.228.31.150",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "IPV4",
+      "name": "62.253.227.114",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "20.250.119.67",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "4.163.8.144",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "20.208.89.80",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "40.78.162.192/28",
+      "registrar": null
+     },
+     {
+      "rel": "RESOLVES_TO",
+      "label": "IPV4",
+      "name": "74.161.79.192",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "172.170.3.48/28",
+      "registrar": null
+     },
+     {
+      "rel": "SPF_IP",
+      "label": "PREFIX",
+      "name": "172.170.10.240/28",
+      "registrar": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "contact-data-withheld"
+     }
+    ]
+   },
+   {
+    "query": "MATCH (d:HOSTNAME {name: $v})<-[r:NAMESERVER_FOR|MAIL_FOR]-(m:HOSTNAME) RETURN type(r) AS rel, m.name AS name LIMIT 26 PER TYPE(r)",
+    "params": {
+     "v": "github.com"
+    },
+    "rows": [
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "ns-421.awsdns-52.com"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "aspmx.l.google.com"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "alt1.aspmx.l.google.com"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "alt2.aspmx.l.google.com"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "alt3.aspmx.l.google.com"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "alt4.aspmx.l.google.com"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "ns-520.awsdns-01.net"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "dns1.p08.nsone.net"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "dns2.p08.nsone.net"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "dns3.p08.nsone.net"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "dns4.p08.nsone.net"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "ns-1283.awsdns-32.org"
+     },
+     {
+      "rel": "NAMESERVER_FOR",
+      "name": "ns-1707.awsdns-21.co.uk"
+     },
+     {
+      "rel": "MAIL_FOR",
+      "name": "github-com.mail.protection.outlook.com"
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "tls": [
+   {
+    "query": "MATCH (ip:IPV4 {name: $v})-[:EMITS_TLS_FINGERPRINT]->(t:TLS_FINGERPRINT) WITH t MATCH (t)<-[:EMITS_TLS_FINGERPRINT]-(co:IPV4) RETURN t.name AS fingerprint, t.kind AS kind, t.family AS family, t.category AS category, count(DISTINCT co) AS cluster_size ORDER BY cluster_size DESC",
+    "params": {
+     "v": "45.66.228.169"
+    },
+    "rows": [
+     {
+      "fingerprint": "ja3s:eb1d94daa7e0344597e756a1fb6e7054",
+      "kind": "ja3s",
+      "family": "win.remcos",
+      "category": null,
+      "cluster_size": 23
+     },
+     {
+      "fingerprint": "ja4s:t130200_1301_234ea6891581",
+      "kind": "ja4s",
+      "family": "Gomorrah",
+      "category": null,
+      "cluster_size": 23
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "hash_bad": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "00000077553a5b27a610ac98f29563bbd6e0decc020c2d49e4fa0d89197e7fd8"
+    },
+    "rows": [
+     {
+      "indicator": "00000077553a5b27a610ac98f29563bbd6e0decc020c2d49e4fa0d89197e7fd8",
+      "type": "hash",
+      "available": true,
+      "found": true,
+      "verdictScore": 40.0,
+      "level": "HIGH",
+      "sources": [
+       {
+        "feedId": "hash-intel",
+        "category": null,
+        "isThreat": true,
+        "isPopularity": false,
+        "source": "hash-intel"
+       }
+      ],
+      "advisory": null,
+      "coverage": "known-hash",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "abuse-check-none"
+     }
+    ]
+   }
+  ],
+  "hash_good": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+    },
+    "rows": [
+     {
+      "indicator": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "type": "hash",
+      "available": true,
+      "found": true,
+      "verdictScore": 0.0,
+      "level": "INFO",
+      "sources": [
+       {
+        "feedId": "nsrl",
+        "category": null,
+        "isThreat": false,
+        "isPopularity": false,
+        "source": "nsrl",
+        "kind": "known-good"
+       }
+      ],
+      "advisory": null,
+      "coverage": "known-hash",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "abuse-check-none"
+     }
+    ]
+   }
+  ],
+  "hash_unseen": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "rows": [
+     {
+      "indicator": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "type": "hash",
+      "available": true,
+      "found": false,
+      "verdictScore": 0.0,
+      "level": "UNKNOWN",
+      "sources": null,
+      "advisory": null,
+      "coverage": "no-data",
+      "category": null,
+      "family": null,
+      "label": null,
+      "kind": null
+     }
+    ],
+    "advisories": [
+     {
+      "kind": "abuse-check-none"
+     }
+    ]
+   }
+  ],
+  "cve_kev": [
+   {
+    "query": "CALL explain($ioc) YIELD available, level, sources, advisory, coverage CALL whisper.vulnPosture({cves: [$ioc]}) YIELD kevCount, ransomwareCount, maxEpss, maxCvss RETURN available, level, sources, advisory, coverage, kevCount, ransomwareCount, maxEpss, maxCvss LIMIT 1",
+    "params": {
+     "ioc": "CVE-2021-44228"
+    },
+    "rows": [
+     {
+      "available": true,
+      "level": "CRITICAL",
+      "sources": [
+       {
+        "source": "nvd"
+       },
+       {
+        "source": "cisa-kev"
+       },
+       {
+        "source": "first-epss"
+       },
+       {
+        "source": "ghsa"
+       },
+       {
+        "source": "ghsa:maven"
+       },
+       {
+        "source": "debian"
+       },
+       {
+        "source": "ubuntu"
+       },
+       {
+        "source": "cvss-bt"
+       }
+      ],
+      "advisory": null,
+      "coverage": "known-cve",
+      "kevCount": 1,
+      "ransomwareCount": 1,
+      "maxEpss": 1.0,
+      "maxCvss": 10.0
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "cve_high": [
+   {
+    "query": "CALL explain($ioc) YIELD available, level, sources, advisory, coverage CALL whisper.vulnPosture({cves: [$ioc]}) YIELD kevCount, ransomwareCount, maxEpss, maxCvss RETURN available, level, sources, advisory, coverage, kevCount, ransomwareCount, maxEpss, maxCvss LIMIT 1",
+    "params": {
+     "ioc": "CVE-2020-1234"
+    },
+    "rows": [
+     {
+      "available": true,
+      "level": "HIGH",
+      "sources": [
+       {
+        "source": "nvd"
+       },
+       {
+        "source": "first-epss"
+       }
+      ],
+      "advisory": null,
+      "coverage": "known-cve",
+      "kevCount": 0,
+      "ransomwareCount": 0,
+      "maxEpss": 0.0481,
+      "maxCvss": 7.8
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "cve_unknown": [
+   {
+    "query": "CALL explain($ioc) YIELD available, level, sources, advisory, coverage CALL whisper.vulnPosture({cves: [$ioc]}) YIELD kevCount, ransomwareCount, maxEpss, maxCvss RETURN available, level, sources, advisory, coverage, kevCount, ransomwareCount, maxEpss, maxCvss LIMIT 1",
+    "params": {
+     "ioc": "CVE-2099-99999"
+    },
+    "rows": [
+     {
+      "available": true,
+      "level": "UNKNOWN",
+      "sources": null,
+      "advisory": null,
+      "coverage": "no-data",
+      "kevCount": 0,
+      "ransomwareCount": 0,
+      "maxEpss": 0.0,
+      "maxCvss": 0.0
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "ja3": [
+   {
+    "query": "CALL explain($ioc) YIELD indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind RETURN indicator, type, available, found, verdictScore, level, sources, advisory, coverage, category, family, label, kind LIMIT 1",
+    "params": {
+     "ioc": "ja3:51c64c77e60f3980eea90869b68c58a8"
+    },
+    "rows": [
+     {
+      "indicator": "ja3:51c64c77e60f3980eea90869b68c58a8",
+      "type": "tls-fingerprint",
+      "available": true,
+      "found": true,
+      "verdictScore": null,
+      "level": null,
+      "sources": null,
+      "advisory": null,
+      "coverage": "known-fingerprint",
+      "category": "MALWARE",
+      "family": "Dridex",
+      "label": "Dridex",
+      "kind": "ja3"
+     }
+    ],
+    "advisories": []
+   }
+  ],
+  "url": [
+   {
+    "query": "CALL whisper.assessUrl($ioc) YIELD band, path_band, apex_band, path_coverage, apex_coverage RETURN band, path_band, apex_band, path_coverage, apex_coverage LIMIT 1",
+    "params": {
+     "ioc": "https://github.com/whisper-sec/whisper-wazuh"
+    },
+    "rows": [
+     {
+      "band": "NONE",
+      "path_band": "NONE",
+      "apex_band": "NONE",
+      "path_coverage": "no-data",
+      "apex_coverage": "known-clean"
+     }
+    ],
+    "advisories": []
+   }
+  ]
+ }
+}

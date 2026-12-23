@@ -18,6 +18,7 @@ Logging is decoupled: `log_api` defaults to a no-op here; the connector override
 import http.client
 import ipaddress  # noqa: F401 — re-exported for callers that build on parse_ip's return type
 import json
+import math
 import os
 import re
 import ssl
@@ -37,9 +38,17 @@ DEFAULT_TIMEOUT = 10
 DEFAULT_RETRIES = 3
 
 API_QUERY_PATH = '/api/query'
-CONNECTOR_VERSION = '1.0'
+# The bundle's release version: one constant, sent in both user agents (the connector's and
+# whisper-investigate's). tests/test_client.py pins it to the newest CHANGELOG release and
+# release.yml refuses a tag that does not match it.
+CONNECTOR_VERSION = '1.3.0'
 # Must NOT start with 'Python-urllib' — the Whisper API WAF blocks that default UA.
 USER_AGENT = f'whisper-wazuh-connector/{CONNECTOR_VERSION}'
+# Read live from `CALL whisper.quota()` without a key, 2026-12-22.
+KEYLESS_LIMIT_HINT = (
+    'without an API key the limit is 100 queries an hour and 500 a day; '
+    'a free key raises it: https://console.whisper.security/api-keys'
+)
 BACKOFF_BASE = 0.5
 # A few seconds, not 60: the connector runs inside a SYNCHRONOUS integratord callout (one alert
 # at a time, every other integration blocked behind it), so a long backoff sleep stalls the whole
@@ -51,6 +60,8 @@ _CA_BUNDLE_CANDIDATES = (
     '/etc/pki/tls/certs/ca-bundle.crt',  # RHEL/CentOS
     '/etc/ssl/cert.pem',  # Alpine/BSD
 )
+
+_KEY_RE = re.compile(r'[\x21-\x7e]+\Z')  # visible ASCII, no spaces
 
 _DOMAIN_RE = re.compile(
     r'^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+' r'(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$'
@@ -74,6 +85,14 @@ class WhisperTransportError(WhisperError):
     """Network / 5xx / 429-after-retries — transient."""
 
     log_class = 'transport'
+
+
+class WhisperRateLimitError(WhisperTransportError):
+    """HTTP 429 the retry budget could not clear: the hourly or daily query limit is used up, or
+    another request holds the only concurrent slot. Every further query in this run would get the
+    same answer, so callers stop and tell the operator which limit they hit."""
+
+    log_class = 'rate-limit'
 
 
 class WhisperDeadlineError(WhisperTransportError):
@@ -154,13 +173,31 @@ def _http_post(url: str, body: dict, headers: dict, timeout: int) -> 'tuple[int,
 
 
 def _retry_after_seconds(headers: dict) -> 'float | None':
-    value = headers.get('retry-after')
-    if value is None:
-        return None
     try:
-        return max(0.0, float(value))
+        seconds = float(headers.get('retry-after'))
     except (TypeError, ValueError):
         return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _rate_limit_detail(raw: bytes, headers: dict, keyed: bool) -> str:
+    """One operator-readable sentence for a 429: what the API said, when to retry, and the way out
+    for a keyless caller. Never carries the key."""
+    try:
+        problem = json.loads(raw)
+    except ValueError:
+        problem = {}
+    if not isinstance(problem, dict):
+        problem = {}
+    kind = str(problem.get('type') or '').rstrip('/').rsplit('/', 1)[-1]
+    reason = str(problem.get('detail') or problem.get('title') or kind or 'query limit reached')
+    detail = f'HTTP 429 from the Whisper API: {" ".join(reason.split())[:200]}'
+    wait = _retry_after_seconds(headers)
+    if wait is not None:
+        detail += f' (retry after {int(wait)}s)'
+    if not keyed:
+        detail += f'; {KEYLESS_LIMIT_HINT}'
+    return detail
 
 
 def _remaining(deadline: 'float | None') -> 'float | None':
@@ -191,6 +228,19 @@ def _sleep_within(delay: float, deadline: 'float | None', after: str) -> None:
     time.sleep(delay)
 
 
+def key_header(api_key: 'str | None') -> dict:
+    """The API key as a request header; {} without a key.
+
+    A key that cannot be a header value is refused HERE, with a text that never holds it: http.client
+    would raise a ValueError that quotes the whole value, and integratord writes the last line of a
+    failed integration's output to ossec.log."""
+    if not api_key:
+        return {}
+    if not _KEY_RE.match(api_key):
+        raise WhisperAuthError('the API key holds a space or another character that a key never has')
+    return {'X-API-Key': api_key}
+
+
 def execute_query(
     api_url: str,
     api_key: 'str | None',
@@ -199,12 +249,15 @@ def execute_query(
     timeout: int = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
     deadline: 'float | None' = None,
+    advisories: 'list[dict] | None' = None,
 ) -> 'list[dict]':
     """POST one Cypher query to /api/query; return `rows` (list of dicts keyed by column name).
 
     Error taxonomy (drives the `error class=` log line):
       401/403                    → WhisperAuthError (terminal)
-      429 / 5xx after retries    → WhisperTransportError (Retry-After honoured per attempt)
+      429                        → WhisperRateLimitError (a Retry-After longer than the backoff cap
+                                   is a spent quota: raised at once, retrying cannot clear it)
+      5xx after retries          → WhisperTransportError (Retry-After honoured per attempt)
       network failure            → WhisperTransportError
       other 4xx / bad body       → WhisperQueryError
 
@@ -212,12 +265,14 @@ def execute_query(
     request's socket timeout shrinks to what is left, and a retry that would sleep past the
     deadline raises WhisperTransportError instead of sleeping. This is what keeps a synchronous
     integratord callout to seconds when the API is slow or unreachable.
+
+    `advisories` (an optional list) receives the response's advisories: the API's own notes on the
+    answer, such as `contact-data-withheld` when the caller's plan leaves a field out. Zero rows
+    with such a note is not "no data", so callers that can hit one must read it.
     """
     # An explicit User-Agent is REQUIRED: the Whisper API's WAF 403s urllib's default
     # `Python-urllib/x.y` UA (verified live 2026-07-11). Any non-default UA passes.
-    headers = {'Content-Type': 'application/json', 'User-Agent': USER_AGENT}
-    if api_key:
-        headers['X-API-Key'] = api_key
+    headers = {'Content-Type': 'application/json', 'User-Agent': USER_AGENT, **key_header(api_key)}
     body: dict = {'query': cypher}
     if params:
         body['parameters'] = params
@@ -243,13 +298,24 @@ def execute_query(
         if status in (401, 403):
             raise WhisperAuthError(f'HTTP {status} from Whisper API')
         if status == 429 or status >= 500:
-            if attempt < retries:
+            delay = _retry_after_seconds(resp_headers)
+            quota_spent = status == 429 and delay is not None and delay > BACKOFF_CAP
+            if attempt < retries and not quota_spent:
                 attempt += 1
-                delay = _retry_after_seconds(resp_headers)
                 if delay is None:
                     delay = BACKOFF_BASE * (2 ** (attempt - 1))
-                _sleep_within(delay, deadline, f'HTTP {status}')
+                try:
+                    _sleep_within(delay, deadline, f'HTTP {status}')
+                except WhisperDeadlineError:
+                    if status != 429:
+                        raise
+                    # No time left to wait: the limit is the cause the operator has to hear about.
+                    raise WhisperRateLimitError(
+                        _rate_limit_detail(raw, resp_headers, bool(api_key))
+                    ) from None
                 continue
+            if status == 429:
+                raise WhisperRateLimitError(_rate_limit_detail(raw, resp_headers, bool(api_key)))
             raise WhisperTransportError(f'HTTP {status} after {retries} retries')
         if status >= 400:
             raise WhisperQueryError(f'HTTP {status}: {raw[:500].decode("utf-8", "replace")}')
@@ -263,6 +329,8 @@ def execute_query(
         rows = parsed.get('rows')
         if not isinstance(rows, list):
             raise WhisperQueryError('malformed response: missing rows')
+        if advisories is not None:
+            advisories.extend(a for a in parsed.get('advisories') or [] if isinstance(a, dict))
         return rows
 
 
@@ -281,14 +349,15 @@ def _strip_port(value: str) -> str:
 def parse_ip(value: str) -> 'ipaddress.IPv4Address | ipaddress.IPv6Address | None':
     """The ipaddress object for a raw field value, or None when it isn't an IP.
 
-    Strips an ip:port suffix and unwraps IPv4-mapped IPv6 (::ffff:a.b.c.d).
+    Strips an ip:port suffix, unwraps IPv4-mapped IPv6 (::ffff:a.b.c.d) and drops an IPv6 zone
+    (`%eth0`): it means something on one host only, and ipaddress accepts any text there.
     """
     try:
         ip = ipaddress.ip_address(_strip_port(value))
     except ValueError:
         return None
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if ip.version == 6:
+        ip = ip.ipv4_mapped or ipaddress.IPv6Address(int(ip))
     return ip
 
 
@@ -319,6 +388,13 @@ def resolve_api_url(options: dict, environ: dict) -> str:
     return DEFAULT_API_URL
 
 
+def _usable_key(text: 'str | None') -> 'str | None':
+    """The first line that holds something other than the placeholder. A key is one line, so anything
+    after it (a note, an older key) is not part of it."""
+    lines = (line.strip() for line in (text or '').splitlines())
+    return next((line for line in lines if line and line != API_KEY_PLACEHOLDER), None)
+
+
 def resolve_api_key(argv_key: str, environ: dict, key_file: 'str | None' = None) -> 'str | None':
     """WHISPER_API_KEY env → key file (640 root:wazuh) → argv_key; placeholder never counts.
 
@@ -326,17 +402,9 @@ def resolve_api_key(argv_key: str, environ: dict, key_file: 'str | None' = None)
     """
     if key_file is None:
         key_file = KEY_FILE
-    env_key = environ.get('WHISPER_API_KEY', '').strip()
-    if env_key and env_key != API_KEY_PLACEHOLDER:
-        return env_key
     try:
-        with open(key_file) as f:
-            file_key = f.read().strip()
-        if file_key and file_key != API_KEY_PLACEHOLDER:
-            return file_key
+        with open(key_file, encoding='utf-8', errors='replace') as f:
+            file_text = f.read()
     except OSError:
-        pass
-    argv_key = (argv_key or '').strip()
-    if argv_key and argv_key != API_KEY_PLACEHOLDER:
-        return argv_key
-    return None
+        file_text = None
+    return _usable_key(environ.get('WHISPER_API_KEY')) or _usable_key(file_text) or _usable_key(argv_key)
