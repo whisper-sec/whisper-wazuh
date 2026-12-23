@@ -5,7 +5,7 @@
 
 services:
   wazuh.agent:
-    image: wazuh/wazuh-agent:4.14.5
+    image: wazuh/wazuh-agent:4.14.12@sha256:08c4312b431bed7e4d1cb8f8d8e6e6fc92b6a6c66989d0e694984183f761db30
     hostname: wazuh.agent
     restart: always
     depends_on:

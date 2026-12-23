@@ -1,7 +1,9 @@
 # Wazuh App Copyright (C) 2017, Wazuh Inc. (License GPLv2)
+# Local modifications (whisper-wazuh): images pinned by digest, and every port published on 127.0.0.1
+# only, because this stack runs with the public default passwords. The full list is in ../README.md.
 services:
   wazuh.manager:
-    image: wazuh/wazuh-manager:4.14.5
+    image: wazuh/wazuh-manager:4.14.12@sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290
     hostname: wazuh.manager
     restart: always
     ulimits:
@@ -12,10 +14,9 @@ services:
         soft: 655360
         hard: 655360
     ports:
-      - "1514:1514"
-      - "1515:1515"
-      - "514:514/udp"
-      - "55000:55000"
+      - "127.0.0.1:1514:1514"
+      - "127.0.0.1:1515:1515"
+      - "127.0.0.1:55000:55000"
     environment:
       # Whisper API key for the custom-whisper connector — sourced from a gitignored .env
       # (see .env.example). Empty by default; the connector then falls back to the key file
@@ -49,11 +50,11 @@ services:
       - ./config/wazuh_cluster/wazuh_manager.conf:/wazuh-config-mount/etc/ossec.conf
 
   wazuh.indexer:
-    image: wazuh/wazuh-indexer:4.14.5
+    image: wazuh/wazuh-indexer:4.14.12@sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf
     hostname: wazuh.indexer
     restart: always
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     environment:
       - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"
     ulimits:
@@ -74,14 +75,14 @@ services:
       - ./config/wazuh_indexer/internal_users.yml:/usr/share/wazuh-indexer/config/opensearch-security/internal_users.yml
 
   wazuh.dashboard:
-    image: wazuh/wazuh-dashboard:4.14.5
+    image: wazuh/wazuh-dashboard:4.14.12@sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8
     hostname: wazuh.dashboard
     restart: always
     ports:
       # Local modification (whisper-wazuh): moved 443 -> 5601 so the Traefik
       # reverse proxy can own :443 for domain-based access. Direct access stays
       # available at https://localhost:5601. See docker-compose.traefik.yml.
-      - 5601:5601
+      - "127.0.0.1:5601:5601"
     environment:
       - INDEXER_USERNAME=admin
       - INDEXER_PASSWORD=SecretPassword

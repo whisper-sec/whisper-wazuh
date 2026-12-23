@@ -8,6 +8,7 @@
 #      by the existing Wazuh root CA.
 #   3. Adds the dev domains to /etc/hosts            (needs sudo).
 #   4. Trusts the Wazuh root CA so browsers/curl don't warn (needs sudo).
+#      dev-untrust-ca.sh undoes this.
 #
 # After running, bring the stack up with:
 #   docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
@@ -100,3 +101,5 @@ echo "    docker compose -f docker-compose.yml -f docker-compose.traefik.yml up 
 echo
 log "Then browse to:"
 for d in "${DOMAINS[@]}"; do echo "    https://$d"; done
+echo
+log "This machine now trusts the dev root CA. When you are done with the stack: make dev-untrust-ca"

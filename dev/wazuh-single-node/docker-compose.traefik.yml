@@ -5,7 +5,7 @@
 
 services:
   traefik:
-    image: traefik:v3.3
+    image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
     hostname: traefik
     restart: always
     depends_on:
@@ -13,10 +13,13 @@ services:
       - wazuh.manager
       - wazuh.indexer
     ports:
-      - "443:443"
-      # Traefik dashboard, localhost-only: http://127.0.0.1:8080/dashboard/
+      - "127.0.0.1:443:443"
+      # Traefik dashboard: http://127.0.0.1:8080/dashboard/
       - "127.0.0.1:8080:8080"
     volumes:
       - ./config/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./config/traefik/dynamic:/etc/traefik/dynamic:ro
-      - ./config/certs:/certs:ro
+      # Only the two files Traefik reads. The directory also holds the key of the CA that dev-init.sh
+      # makes this machine trust.
+      - ./config/certs/wildcard.crt:/certs/wildcard.crt:ro
+      - ./config/certs/wildcard.key:/certs/wildcard.key:ro
