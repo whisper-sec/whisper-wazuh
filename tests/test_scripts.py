@@ -1062,6 +1062,7 @@ class TestIndexerWithRealCurl:
         """With --indexer-ca an indexer on localhost is verified too, so this needs no other host."""
         key, pem = certificates
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(pem, key)
         indexer.socket = context.wrap_socket(indexer.socket, server_side=True)
         args = ('--indexer-url', f'https://localhost:{indexer.server_port}', '--indexer-ca')
