@@ -1,0 +1,27 @@
+# Weekly update proposals for what is pinned by commit, hash or digest. Security updates come on top.
+# Not covered, so check them by hand: the nfpm version in release.yml, the certificate generator in
+# dev/wazuh-single-node/generate-indexer-certs.yml and the 5.0 stack (dev/wazuh-5-single-node).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directory: /dev/wazuh-single-node
+    schedule:
+      interval: weekly
+    groups:
+      # The four images must have the same version.
+      wazuh:
+        patterns: ['wazuh/*']
+    ignore:
+      # The integration does not run on Wazuh 5 (docs/wazuh-5.md).
+      - dependency-name: 'wazuh/*'
+        update-types: ['version-update:semver-major']
