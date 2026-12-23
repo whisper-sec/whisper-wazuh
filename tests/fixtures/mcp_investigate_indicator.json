@@ -1,0 +1,87 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":[{\"slug\":\"indicator-enrichment\",\"input\":\"github.com\",\"paramValues\":{\"includeRegistrantContacts\":false},\"steps\":[{\"stepId\":\"verdict\",\"title\":\"Threat verdict\",\"reason\":\"The verdict read returns the graph's own threat level and score for the indicato\",\"status\":\"data\",\"cypher\":\"CALL explain($value)\",\"rowCount\":1,\"engineVersion\":\"trimmed\"},{\"stepId\":\"reverse-dns\",\"title\":\"Co-hosted hostnames\",\"reason\":\"For a raw IP: every hostname RESOLVES_TO it: the co-tenants sharing the address.\",\"status\":\"empty\",\"cypher\":\"trimmed\",\"rowCount\":0,\"engineVersion\":\"trimmed\"}],\"complete\":true,\"coverage\":{\"stepsTotal\":23,\"stepsWithData\":19,\"stepsEmpty\":4,\"stepsNoCoverage\":0,\"stepsTruncated\":0,\"stepsError\":0,\"stepsSkipped\":0,\"stepsOutOfDepth\":0,\"stepsNotApplicable\":0,\"stepsNotRequested\":0,\"stepsUnreported\":0},\"markdown\":\"**Answer:** 37,841 subdomains, 10 resolved addresses.\\n\\ngithub.com is a domain, registered by github hostmaster. It also serves as a nameserver for 6 domains. It also serves as a mail exchanger for 2 domains. 18 domains authorize it to send mail on their behalf. It resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3 and 7 more. It is hosted on Github in San Francisco (South Beach), US. It uses 8 nameservers and 6 mail servers. It has 37841 subdomains.\\n\\n## Findings\\n\\n- github.com is a domain: Registered by github hostmaster. [1]\\n- Hosted on Github in San Francisco (South Beach), US [2]\\n- Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3: Nameservers ns-421.awsdns-52.com, ns-520.awsdns-01.net, dns1.p08.nsone.net. [3]\\n- 37841 subdomains under github.com [4][5]\\n\\n## WHOIS record\\n\\nThe current registration, read from the latest snapshot.\\n\\n- Registrar: Markmonitor Inc.\\n- Registrant org: github hostmaster\\n- Created: 2007-10-09\\n- Expires: 2028-10-09\\n\\n## Nameservers\\n\\n| nameserver |\\n| --- |\\n| `ns-421.awsdns-52.com` |\\n| `ns-520.awsdns-01.net` |\\n| `dns1.p08.nsone.net` |\\n| `dns2.p08.nsone.net` |\\n| `dns3.p08.nsone.net` |\\n| `dns4.p08.nsone.net` |\\n| `ns-1283.awsdns-32.org` |\\n| `ns-1707.awsdns-21.co.uk` |\\n\\n## Evidence\\n\\n1. github.com is a domain\\n2. Hosted on Github in San Francisco (South Beach), US\\n3. Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3\\n4. 37841 subdomains under github.com\\n5. Subdomains & parent\\n\",\"summary\":{\"verdict\":null,\"findings\":[\"github.com is a domain: Registered by github hostmaster.\",\"Hosted on Github in San Francisco (South Beach), US\",\"Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3: Nameservers ns-421.awsdns-52.com, ns-520.awsdns-01.net, dns1.p08.nsone.net.\",\"37841 subdomains under github.com\"]},\"truncations\":[{\"layer\":\"profile\",\"kind\":\"rows\",\"target\":\"whois-history:history\",\"dropped\":10,\"of\":30},{\"layer\":\"profile\",\"kind\":\"rows\",\"target\":\"technologies:table\",\"dropped\":80,\"of\":100}]}],\"slugsRun\":[\"indicator-enrichment\"]}"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "results": [
+        {
+          "slug": "indicator-enrichment",
+          "input": "github.com",
+          "paramValues": {
+            "includeRegistrantContacts": false
+          },
+          "steps": [
+            {
+              "stepId": "verdict",
+              "title": "Threat verdict",
+              "reason": "The verdict read returns the graph's own threat level and score for the indicato",
+              "status": "data",
+              "cypher": "CALL explain($value)",
+              "rowCount": 1,
+              "engineVersion": "trimmed"
+            },
+            {
+              "stepId": "reverse-dns",
+              "title": "Co-hosted hostnames",
+              "reason": "For a raw IP: every hostname RESOLVES_TO it: the co-tenants sharing the address.",
+              "status": "empty",
+              "cypher": "trimmed",
+              "rowCount": 0,
+              "engineVersion": "trimmed"
+            }
+          ],
+          "complete": true,
+          "coverage": {
+            "stepsTotal": 23,
+            "stepsWithData": 19,
+            "stepsEmpty": 4,
+            "stepsNoCoverage": 0,
+            "stepsTruncated": 0,
+            "stepsError": 0,
+            "stepsSkipped": 0,
+            "stepsOutOfDepth": 0,
+            "stepsNotApplicable": 0,
+            "stepsNotRequested": 0,
+            "stepsUnreported": 0
+          },
+          "markdown": "**Answer:** 37,841 subdomains, 10 resolved addresses.\n\ngithub.com is a domain, registered by github hostmaster. It also serves as a nameserver for 6 domains. It also serves as a mail exchanger for 2 domains. 18 domains authorize it to send mail on their behalf. It resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3 and 7 more. It is hosted on Github in San Francisco (South Beach), US. It uses 8 nameservers and 6 mail servers. It has 37841 subdomains.\n\n## Findings\n\n- github.com is a domain: Registered by github hostmaster. [1]\n- Hosted on Github in San Francisco (South Beach), US [2]\n- Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3: Nameservers ns-421.awsdns-52.com, ns-520.awsdns-01.net, dns1.p08.nsone.net. [3]\n- 37841 subdomains under github.com [4][5]\n\n## WHOIS record\n\nThe current registration, read from the latest snapshot.\n\n- Registrar: Markmonitor Inc.\n- Registrant org: github hostmaster\n- Created: 2007-10-09\n- Expires: 2028-10-09\n\n## Nameservers\n\n| nameserver |\n| --- |\n| `ns-421.awsdns-52.com` |\n| `ns-520.awsdns-01.net` |\n| `dns1.p08.nsone.net` |\n| `dns2.p08.nsone.net` |\n| `dns3.p08.nsone.net` |\n| `dns4.p08.nsone.net` |\n| `ns-1283.awsdns-32.org` |\n| `ns-1707.awsdns-21.co.uk` |\n\n## Evidence\n\n1. github.com is a domain\n2. Hosted on Github in San Francisco (South Beach), US\n3. Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3\n4. 37841 subdomains under github.com\n5. Subdomains & parent\n",
+          "summary": {
+            "verdict": null,
+            "findings": [
+              "github.com is a domain: Registered by github hostmaster.",
+              "Hosted on Github in San Francisco (South Beach), US",
+              "Resolves to 140.82.112.4, 140.82.114.4, 140.82.121.3: Nameservers ns-421.awsdns-52.com, ns-520.awsdns-01.net, dns1.p08.nsone.net.",
+              "37841 subdomains under github.com"
+            ]
+          },
+          "truncations": [
+            {
+              "layer": "profile",
+              "kind": "rows",
+              "target": "whois-history:history",
+              "dropped": 10,
+              "of": 30
+            },
+            {
+              "layer": "profile",
+              "kind": "rows",
+              "target": "technologies:table",
+              "dropped": 80,
+              "of": 100
+            }
+          ]
+        }
+      ],
+      "slugsRun": [
+        "indicator-enrichment"
+      ]
+    }
+  }
+}

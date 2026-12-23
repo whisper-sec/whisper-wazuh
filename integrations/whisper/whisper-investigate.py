@@ -1,84 +1,111 @@
 #!/usr/bin/env python3
-"""whisper-investigate — analyst-triggered on-demand Whisper investigation (Pattern A / #33).
+"""whisper-investigate: run one Whisper investigation against an indicator, on demand.
 
-Runs a heavy Whisper *workflow* (a multi-step investigation, e.g. the 81-step `indicator`
-Threat Investigation) against one IOC and writes a Markdown or JSON report. Unlike the
-per-alert connector (custom-whisper.py), this is invoked by an ANALYST on demand — not by
-integratord — so it takes flags and prints a report rather than injecting an alert.
+Unlike the per-alert connector (custom-whisper.py), this is started by an ANALYST and not by
+integratord, so it takes flags and prints a Markdown or JSON report instead of injecting an alert.
 
-Transport: Whisper workflows are NOT on the REST /api/query surface — they run only via the
-MCP server (mcp.whisper.security) over MCP Streamable-HTTP JSON-RPC (initialize →
-notifications/initialized → tools/call run_workflow). This module speaks that protocol with
-the stdlib, reusing whisper_client for the TLS context, the WAF-safe transport and the auth /
-error taxonomy. Verified live 2026-07-14.
+Transport: the investigations are named tools on the MCP server (mcp.whisper.security), not on the
+REST /api/query surface. This module speaks MCP Streamable-HTTP JSON-RPC (initialize, then
+notifications/initialized, then tools/call) with the stdlib, and reuses whisper_client for the TLS
+context, the WAF-safe transport and the auth / error taxonomy. TOOLS maps each --workflow slug to
+its tool; names and arguments were checked against the live tools/list on 2026-12-23.
 
-Runtime: the manager's bundled Python (3.10) — stdlib only. Installs alongside the connector
+Runtime: the manager's bundled Python (3.10), stdlib only. Installs alongside the connector
 in /var/ossec/integrations/ (whisper_client.py is its sibling on sys.path[0]).
 
 Usage:
-  whisper-investigate <ioc> [--workflow SLUG] [--format md|json] [--out FILE]
-                            [--api-key KEY] [--mcp-url URL] [--timeout SECONDS] [--verbose]
+  whisper-investigate <indicator> [--workflow SLUG] [--format md|json] [--out FILE]
+                                  [--api-key KEY] [--mcp-url URL] [--timeout SECONDS] [--verbose]
 """
 
 import argparse
 import http.client
+import ipaddress
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+from typing import NamedTuple
 
 from whisper_client import (
     API_KEY_PLACEHOLDER,
+    CONNECTOR_VERSION,
     WhisperAuthError,
     WhisperError,
     WhisperQueryError,
     WhisperTransportError,
     _http_post,
     classify_domain,
+    key_header,
     parse_ip,
     resolve_api_key,
 )
 
-VERSION = '0.1'
 # The WAF blocks urllib's default UA on both hosts; use our own (whisper_client's rule).
-USER_AGENT = f'whisper-investigate/{VERSION}'
+USER_AGENT = f'whisper-investigate/{CONNECTOR_VERSION}'
 DEFAULT_MCP_URL = 'https://mcp.whisper.security/'
 MCP_PROTOCOL_VERSION = '2025-06-18'
 DEFAULT_WORKFLOW = 'indicator'
-# A heavy workflow blocks 13-23s (indicator, live); default well above that.
+# The call blocks until the whole investigation is done, so allow far more than a graph query.
 DEFAULT_TIMEOUT = 90
 
-# Exit codes — 2 (argparse), 3 bad IOC, 8 terminal auth (mirrors the connector's ERR_AUTH), 1 other.
+# Exit codes: 2 usage (argparse, unknown --workflow), 3 bad indicator, 8 terminal auth (mirrors the
+# connector's ERR_AUTH), 1 other.
+ERR_USAGE = 2
 ERR_BAD_IOC = 3
 ERR_AUTH = 8
 ERR_GENERAL = 1
 
-# Investigation-oriented workflows; slug -> human title for the report H1. Any other slug is
-# still accepted (the MCP server validates it) and titled by its slug.
-WORKFLOWS = {
-    'indicator': 'Threat Investigation',
-    'indicator-enrichment': 'Indicator Enrichment',
-    'attack-surface': 'Attack-Surface Mapper',
-    'typosquat': 'Typosquat & Brand-Impersonation Scan',
-    'subdomain-takeover': 'Subdomain Takeover Detection',
-    'bgp-hijack-exposure': 'BGP Hijack & Routing-Hygiene Audit',
-    'build-takedown-evidence-package': 'Takedown Evidence Package',
-    'infrastructure-mapping': 'Digital Infrastructure Mapping',
-    'supply-chain': 'Supply-Chain Dependency Mapping',
-    'nameserver-hijack-dns-consistency': 'Nameserver & DNS Delegation Audit',
-    'route-health': 'Network & Routing Report',
+DOMAIN = frozenset({'domain'})
+ANY_KIND = frozenset({'domain', 'ipv4', 'ipv6', 'asn', 'prefix'})
+
+
+class Tool(NamedTuple):
+    name: str  # the MCP tool
+    argument: str  # the tool argument that takes the indicator
+    kinds: 'frozenset[str]'  # the indicator kinds the tool accepts
+    title: str  # the report heading
+
+
+# slug -> tool. A slug outside this table is refused before any call: the server would only
+# answer "unknown tool", which does not tell the analyst what to type instead.
+TOOLS = {
+    'indicator': Tool('investigate_indicator', 'indicator', ANY_KIND, 'Threat Investigation'),
+    'indicator-enrichment': Tool(
+        'get_threat_context', 'indicator', frozenset({'domain', 'ipv4', 'ipv6'}), 'Threat Context'
+    ),
+    'attack-surface': Tool('map_attack_surface', 'domain', DOMAIN, 'Attack-Surface Mapper'),
+    'typosquat': Tool('find_typosquats', 'domain', DOMAIN, 'Typosquat & Brand-Impersonation Scan'),
+    'subdomain-takeover': Tool('find_subdomain_takeovers', 'domain', DOMAIN, 'Subdomain Takeover Detection'),
+    'bgp-hijack-exposure': Tool(
+        'check_bgp_hijack_exposure', 'asn', frozenset({'asn'}), 'BGP Hijack & Routing-Hygiene Audit'
+    ),
+    'build-takedown-evidence-package': Tool(
+        'build_takedown_package', 'domain', DOMAIN, 'Takedown Evidence Package'
+    ),
+    'infrastructure-mapping': Tool(
+        'map_infrastructure', 'target', ANY_KIND, 'Digital Infrastructure Mapping'
+    ),
+    'supply-chain': Tool('map_supply_chain', 'domain', DOMAIN, 'Supply-Chain Dependency Mapping'),
+    'nameserver-hijack-dns-consistency': Tool(
+        'audit_dns_delegation', 'domain', DOMAIN, 'Nameserver & DNS Delegation Audit'
+    ),
+    'route-health': Tool(
+        'check_route_health', 'target', frozenset({'asn', 'prefix'}), 'Network & Routing Report'
+    ),
 }
 
-_SEV_BADGE = {
-    'error': '🔴',
-    'warning': '🟠',
-    'info': '🔵',
-    'critical': '🔴',
-    'high': '🟠',
-    'medium': '🟡',
-    'low': '🔵',
+_KIND_NAMES = {
+    'domain': 'domain',
+    'ipv4': 'IPv4 address',
+    'ipv6': 'IPv6 address',
+    'asn': 'ASN',
+    'prefix': 'network prefix',
 }
+
+_ASN_RE = re.compile(r'(?:AS)?([0-9]{1,10})', re.IGNORECASE)
 
 
 def log_verbose(enabled: bool, msg: str) -> None:
@@ -88,14 +115,24 @@ def log_verbose(enabled: bool, msg: str) -> None:
 
 # --- IOC detection ------------------------------------------------------------------------
 def detect_ioc_type(ioc: str) -> 'tuple[str, str] | None':
-    """(normalized_ioc, 'ipv4'|'ipv6'|'domain') or None when it isn't a recognizable IOC.
+    """(normalized value, 'ipv4'|'ipv6'|'asn'|'prefix'|'domain'), or None when it is none of them.
 
-    Reuses the connector's IOC primitives but NOT its is_global guard — an analyst may
+    Reuses the connector's IOC primitives but NOT its is_global guard: an analyst may
     deliberately investigate a private/reserved address, so we don't reject those here.
     """
+    ioc = ioc.strip()
     ip = parse_ip(ioc)
     if ip is not None:
         return str(ip), ('ipv4' if ip.version == 4 else 'ipv6')
+    asn = _ASN_RE.fullmatch(ioc)
+    if asn is not None:
+        number = int(asn.group(1))
+        return (f'AS{number}', 'asn') if 0 < number < 2**32 else None
+    if '/' in ioc:
+        try:
+            return str(ipaddress.ip_network(ioc, strict=False)), 'prefix'
+        except ValueError:
+            return None
     domain = classify_domain(ioc)
     if domain is not None:
         return domain, 'domain'
@@ -146,10 +183,11 @@ def _result_text(result: dict) -> str:
     return ''
 
 
-def run_workflow(
-    mcp_url: str, api_key: str, slug: str, ioc: str, timeout: int, verbose: bool = False
-) -> dict:
-    """Run one workflow via MCP and return the normalized run envelope (results[0]).
+def run_tool(mcp_url: str, api_key: str, slug: str, ioc: str, timeout: int, verbose: bool = False) -> dict:
+    """Run the tool behind `slug` via MCP and return its result object.
+
+    The investigation tools answer {results: [{markdown, summary, coverage, ...}]};
+    get_threat_context answers {rows: [{feeds, actors, ...}]}. Either way that is one object.
 
     Raises WhisperAuthError (401/403), WhisperTransportError (network / 5xx), or
     WhisperQueryError (JSON-RPC error, tool error, malformed body).
@@ -158,13 +196,14 @@ def run_workflow(
     # go out in cleartext (an analyst pointing --mcp-url at http://attacker would else leak it).
     if not mcp_url.lower().startswith('https://'):
         raise WhisperError(f'refusing to send the API key over a non-HTTPS URL: {mcp_url}')
+    tool = TOOLS[slug]
     session = {'id': None}
 
     def call(payload: dict, want_id: 'int | None') -> dict:
         headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json, text/event-stream',
-            'X-API-Key': api_key,
+            **key_header(api_key),
             'User-Agent': USER_AGENT,
             'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
         }
@@ -204,7 +243,7 @@ def run_workflow(
                 'params': {
                     'protocolVersion': MCP_PROTOCOL_VERSION,
                     'capabilities': {},
-                    'clientInfo': {'name': 'whisper-investigate', 'version': VERSION},
+                    'clientInfo': {'name': 'whisper-investigate', 'version': CONNECTOR_VERSION},
                 },
             },
             1,
@@ -212,182 +251,159 @@ def run_workflow(
     )
     # 2) initialized notification (no id / no result body expected)
     call({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, None)
-    # 3) tools/call run_workflow — the blocking run
+    # 3) tools/call: the blocking run
     resp = call(
         {
             'jsonrpc': '2.0',
             'id': 2,
             'method': 'tools/call',
-            'params': {
-                'name': 'run_workflow',
-                'arguments': {
-                    'runs': [{'slug': slug, 'input': ioc}],
-                    'format': 'compact',
-                    'output': {'emit': 'query-only', 'slices': ['summary', 'details', 'lede', 'evidence']},
-                },
-            },
+            'params': {'name': tool.name, 'arguments': {tool.argument: ioc}},
         },
         2,
     )
     check_rpc(resp)
     result = resp.get('result') or {}
     if result.get('isError'):
-        raise WhisperQueryError(f'workflow returned an error: {_result_text(result)[:300]}')
-    # The report envelope is structuredContent, or the stringified envelope in content[0].text.
-    # Guard EVERY server-supplied shape with isinstance — a non-dict (array/scalar) must raise a
+        raise WhisperQueryError(f'{tool.name} returned an error: {_result_text(result)[:300]}')
+    # The envelope is structuredContent, or the same object as a string in content[0].text.
+    # Guard EVERY server-supplied shape with isinstance: a non-dict (array/scalar) must raise a
     # clean WhisperQueryError, never an AttributeError that escapes main() as a traceback.
     envelope = result.get('structuredContent')
     if not isinstance(envelope, dict):
         try:
-            parsed = json.loads(_result_text(result))
-            envelope = parsed if isinstance(parsed, dict) else None
+            envelope = json.loads(_result_text(result))
         except ValueError:
             envelope = None
-    runs = envelope.get('results') if isinstance(envelope, dict) else None
-    if not isinstance(runs, list) or not runs:
-        raise WhisperQueryError('MCP returned no workflow results')
-    run = runs[0]
-    if not isinstance(run, dict):
-        raise WhisperQueryError('MCP returned a malformed workflow result')
-    return {'run': run, 'references': envelope.get('references', {}), 'quota': envelope.get('quota', {})}
+    if not isinstance(envelope, dict):
+        raise WhisperQueryError(f'{tool.name} returned no result object')
+    items = envelope.get('results', envelope.get('rows'))
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        raise WhisperQueryError(f'{tool.name} returned no results')
+    found = items[0]
+    # An empty report must not look like a clean one, so a missing report is an error.
+    if 'results' in envelope and not (isinstance(found.get('markdown'), str) and found['markdown'].strip()):
+        raise WhisperQueryError(f'{tool.name} returned no report')
+    return found
 
 
 # --- report rendering ---------------------------------------------------------------------
-def _headline(text: str) -> 'tuple[str, str]':
-    """Split a summary fact 'Headline: explanation' into (bold headline, rest)."""
-    head, sep, rest = str(text).partition(': ')
-    return (head, rest) if sep else (text, '')
+def _dicts(value: object) -> 'list[dict]':
+    """The dict items of a server-supplied list; [] for a JSON null or any other shape."""
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
-_TABLE_ROW_CAP = 50
+# coverage counter -> how the report words it.
+_COVERAGE_GAPS = (
+    ('stepsEmpty', 'empty'),
+    ('stepsNoCoverage', 'not covered'),
+    ('stepsTruncated', 'truncated'),
+    ('stepsError', 'failed'),
+    ('stepsUnreported', 'not reported'),
+    ('stepsSkipped', 'skipped'),  # last, because the reasons below follow it
+)
+# These count the skipped steps again, by reason, so they must not be added to the gaps.
+_SKIP_REASONS = (
+    ('stepsOutOfDepth', 'out of depth'),
+    ('stepsNotApplicable', 'not applicable'),
+    ('stepsNotRequested', 'not requested'),
+)
 
 
-def _render_view(view: dict, out: list) -> None:
-    # Every list field uses `or []` (not `.get(k, [])`): the workflow orchestrator can emit a
-    # JSON `null` for an empty field, and iterating None would crash the whole report.
-    if not isinstance(view, dict):
-        return
-    kind = view.get('kind')
-    if kind == 'stats':
-        for item in view.get('items') or []:
-            hint = f" _{item['hint']}_" if item.get('hint') else ''
-            out.append(f"- **{item.get('label', '')}:** {item.get('value', '')}{hint}")
-    elif kind == 'coverage':
-        if view.get('caption'):
-            out.append(f"_{view['caption']}_")
-        for chk in view.get('checks') or []:
-            mark = '✓' if chk.get('state') == 'present' else '✗'
-            note = f" — {chk['note']}" if chk.get('note') else ''
-            out.append(f"- {mark} {chk.get('label', '')}{note}")
-    elif kind == 'findings':
-        for f in view.get('items') or []:
-            badge = _SEV_BADGE.get(str(f.get('severity', '')).lower(), '•')
-            out.append(f"- {badge} **{f.get('title', '')}** — {f.get('detail', '')}")
-            if f.get('fix'):
-                out.append(f"  - _Fix:_ {f['fix']}")
-    elif kind == 'table':
-        cols = view.get('columns') or []
-        rows = view.get('rows') or []
-        if cols:
-            out.append('| ' + ' | '.join(str(c) for c in cols) + ' |')
-            out.append('| ' + ' | '.join('---' for _ in cols) + ' |')
-            for row in rows[:_TABLE_ROW_CAP]:
-                out.append('| ' + ' | '.join(str(c) for c in (row or [])) + ' |')
-            if len(rows) > _TABLE_ROW_CAP:  # never silently drop evidence rows
-                out.append(f'_… {len(rows) - _TABLE_ROW_CAP} more row(s) not shown (use --format json)_')
-    else:  # unknown kind — never crash; dump defensively
-        out.append('```json')
-        out.append(json.dumps(view, indent=2, ensure_ascii=False)[:2000])
-        out.append('```')
+def _coverage_lines(result: dict) -> 'list[str]':
+    cov = result.get('coverage')
+    if not isinstance(cov, dict):
+        return []
+    line = f'{cov.get("stepsWithData", 0)} of {cov.get("stepsTotal", 0)} steps returned data'
+    gaps = ', '.join(f'{cov[key]} {label}' for key, label in _COVERAGE_GAPS if cov.get(key))
+    reasons = ', '.join(f'{cov[key]} {label}' for key, label in _SKIP_REASONS if cov.get(key))
+    if gaps:
+        line += f' ({gaps}: {reasons})' if reasons else f' ({gaps})'
+    out = ['', '## Coverage', '', f'{line}. No data is not proof of benign.']
+    if result.get('complete') is False:
+        out += ['', 'This investigation is INCOMPLETE. Steps without an answer:', '']
+        for step in _dicts(result.get('incompleteSteps')):
+            reason = f' ({step["reason"]})' if step.get('reason') else ''
+            out.append(f'- {step.get("stepId")}: {step.get("status")}{reason}')
+    return out
 
 
-def render_markdown(payload: dict, ioc: str, slug: str) -> str:
-    # Every optional field is guarded and every list uses `or []` — the report must render (or
-    # degrade gracefully) for ANY server-supplied shape, incl. JSON nulls and non-dict elements,
-    # rather than crash main() with a traceback.
-    run = payload.get('run') or {}
-    derived = run.get('derived') or {}
-    title = WORKFLOWS.get(slug, slug)
-    cov = run.get('coverage') or {}  # null-safe (a JSON null coverage must not crash the meta line)
-    out = [f'# Whisper Investigation: {ioc}', '']
-    meta = f'**{title}** · {cov.get("stepsTotal", "?")} steps'
-    if run.get('totalLatencyMs') is not None:
-        meta += f' · {run["totalLatencyMs"]} ms'
-    if run.get('complete') is False:
-        meta += ' · ⚠️ INCOMPLETE'
-    out.append(meta)
-    lede = derived.get('lede')
-    if isinstance(lede, dict):  # some workflows (indicator) return {text, evidence}
-        lede = lede.get('text', '')
-    if isinstance(lede, str) and lede.strip():
-        out += ['', lede]
+def _truncation_lines(result: dict) -> 'list[str]':
+    cuts = _dicts(result.get('truncations'))
+    if not cuts:
+        return []
+    out = ['', '## Truncations', '']
+    for cut in cuts:
+        where = cut.get('target') or cut.get('layer') or 'report'
+        what = cut.get('kind') or 'items'
+        if cut.get('of') is not None:
+            out.append(f'- {where}: {cut.get("dropped", "?")} of {cut["of"]} {what} not shown')
+        else:
+            out.append(f'- {where}: {cut.get("dropped", "some")} {what} not shown')
+    return out
 
-    verdict = derived.get('verdict')
-    if isinstance(verdict, dict):
-        score = verdict.get('score', 0)
-        score_str = f'{score:.2f}' if isinstance(score, (int, float)) else score
-        out += ['', f"## Verdict: {verdict.get('level', 'NONE')} (score {score_str})"]
-        for factor in verdict.get('factors') or []:
-            out.append(f"- {factor.get('label', '')}" if isinstance(factor, dict) else f'- {factor}')
-        if verdict.get('sources'):
-            out.append(f"- _sources: {', '.join(str(s) for s in verdict['sources'])}_")
 
-    summary = derived.get('summary') or []
-    if summary:
-        out += ['', '## Summary']
-        for fact in summary:
-            if not isinstance(fact, dict):
-                continue
-            badge = _SEV_BADGE.get(str(fact.get('severity', '')).lower(), '•')
-            head, rest = _headline(fact.get('text', ''))
-            out.append(f'- {badge} **{head}**' + (f' — {rest}' if rest else ''))
+def _day(epoch_ms: object) -> str:
+    if not isinstance(epoch_ms, (int, float)):
+        return 'unknown'
+    return time.strftime('%Y-%m-%d', time.gmtime(epoch_ms / 1000))
 
-    details = [s for s in (derived.get('details') or []) if isinstance(s, dict)]
-    for section in sorted(details, key=lambda s: (str(s.get('group', '')), s.get('order', 0) or 0)):
-        out += ['', f"## {section.get('title', 'Section')}"]
-        if section.get('description'):
-            out.append(f"> {section['description']}")
-        for view in section.get('views') or []:
-            _render_view(view, out)
 
-    if cov:
-        out += [
-            '',
-            '## Coverage',
-            f"{cov.get('stepsWithData', 0)}/{cov.get('stepsTotal', 0)} steps returned data "
-            f"({cov.get('stepsEmpty', 0)} empty, {cov.get('stepsSkipped', 0)} skipped, "
-            f"{cov.get('stepsError', 0)} error). No-data is not proof of benign.",
-        ]
+def _context_lines(row: dict) -> 'list[str]':
+    """get_threat_context answers with one row and no server-side report, so list it here."""
+    out = ['## Threat feeds', '']
+    feeds = _dicts(row.get('feeds'))
+    for feed in feeds:
+        kind = 'threat' if feed.get('isThreat') else 'not a threat list'
+        seen = _day(feed.get('lastSeen'))  # a feed that stopped listing it long ago is still here
+        out.append(
+            f'- {feed.get("name") or feed.get("feedId")} ({feed.get("category")}, {kind}, last seen {seen})'
+        )
+    if not feeds:
+        out.append('- none')
+    for key, title in (
+        ('actors', 'Threat actors'),
+        ('techniques', 'ATT&CK techniques'),
+        ('tags', 'Tags'),
+        ('signals', 'Signals'),
+    ):
+        items = row.get(key) if isinstance(row.get(key), list) else []
+        out += ['', f'## {title}', '']
+        out += [f'- {_context_item(item)}' for item in items] or ['- none']
+    cov = row.get('coverage')
+    if isinstance(cov, dict):
+        out += ['', '## Coverage', '', ', '.join(f'{k}: {v}' for k, v in cov.items())]
+        out.append('Attribution data is sparse: an empty actor list does not mean "no actor".')
+    cut = row.get('truncated')
+    if isinstance(cut, list) and cut:
+        out += ['', '## Truncations', '', f'- not the full list: {", ".join(str(t) for t in cut)}']
+    return out
 
-    evidence = derived.get('evidence') or []
-    if evidence:
-        out += ['', '## Evidence']
-        for ev in evidence:
-            if not isinstance(ev, dict):
-                continue
-            prov = ev.get('provenance') or {}
-            out.append(f"- **{ev.get('id', '')}** ({prov.get('rowCount', 0)} rows): {ev.get('fact', '')}")
-            if prov.get('query'):
-                out.append(f"  ```cypher\n  {prov['query']}\n  ```")
+
+def _context_item(item: object) -> str:
+    if not isinstance(item, dict):
+        return str(item)
+    name = item.get('name') or item.get('id')
+    if name is None:
+        return json.dumps(item, ensure_ascii=False)
+    ident = item.get('id')
+    return f'{name} ({ident})' if ident and ident != name else str(name)
+
+
+def render_markdown(result: dict, ioc: str, slug: str) -> str:
+    """The server's own report, then what it covered and what it left out."""
+    out = [f'# Whisper Investigation: {ioc}', '', f'**{TOOLS[slug].title}**', '']
+    if 'markdown' in result:
+        out += [result['markdown'].strip(), *_coverage_lines(result), *_truncation_lines(result)]
+    else:
+        out += _context_lines(result)
     out.append('')
     return '\n'.join(out)
 
 
-def render_json(payload: dict, ioc: str, slug: str) -> str:
-    run = payload['run']
-    return json.dumps(
-        {
-            'ioc': ioc,
-            'workflow': slug,
-            'complete': run.get('complete'),
-            'total_latency_ms': run.get('totalLatencyMs'),
-            'coverage': run.get('coverage'),
-            'derived': run.get('derived'),
-            'references': payload.get('references'),
-        },
-        indent=2,
-        ensure_ascii=False,
-    )
+def render_json(result: dict, ioc: str, slug: str) -> str:
+    """The server's result object, plus what was asked and which tool answered."""
+    asked = {'ioc': ioc, 'workflow': slug, 'tool': TOOLS[slug].name}
+    return json.dumps({**asked, **result, **asked}, indent=2, ensure_ascii=False)
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -403,13 +419,13 @@ def resolve_cli_key(flag_key: 'str | None', environ: dict) -> 'str | None':
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog='whisper-investigate',
-        description='Run a Whisper investigation workflow against an IOC and print a report.',
+        description='Run a Whisper investigation against one indicator and print a report.',
     )
-    p.add_argument('ioc', help='the indicator to investigate (IP, IPv6, or domain)')
+    p.add_argument('ioc', help='the indicator: domain, IP, ASN (AS15169 or 15169) or network prefix')
     p.add_argument(
         '--workflow',
         default=DEFAULT_WORKFLOW,
-        help=f'workflow slug (default: {DEFAULT_WORKFLOW}). Known: {", ".join(sorted(WORKFLOWS))}',
+        help=f'investigation to run (default: {DEFAULT_WORKFLOW}). One of: {", ".join(sorted(TOOLS))}',
     )
     p.add_argument('--format', choices=('md', 'json'), default='md', help='report format (default: md)')
     p.add_argument('--out', help='write the report to FILE instead of stdout')
@@ -432,11 +448,30 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: 'list[str]') -> int:
     args = build_parser().parse_args(argv)
 
+    tool = TOOLS.get(args.workflow)
+    if tool is None:
+        print(
+            f'whisper-investigate: unknown workflow {args.workflow!r}. Valid: {", ".join(sorted(TOOLS))}',
+            file=sys.stderr,
+        )
+        return ERR_USAGE
+
     detected = detect_ioc_type(args.ioc)
     if detected is None:
-        print(f'whisper-investigate: not a recognizable IOC (IP or domain): {args.ioc}', file=sys.stderr)
+        print(
+            f'whisper-investigate: not a recognizable indicator (domain, IP, ASN or prefix): {args.ioc}',
+            file=sys.stderr,
+        )
         return ERR_BAD_IOC
-    ioc, _ioc_type = detected
+    ioc, kind = detected
+    if kind not in tool.kinds:
+        takes = ', '.join(name for k, name in _KIND_NAMES.items() if k in tool.kinds)
+        print(
+            f'whisper-investigate: {args.workflow} does not take an indicator of type '
+            f'{_KIND_NAMES[kind]} ({ioc}). It takes: {takes}',
+            file=sys.stderr,
+        )
+        return ERR_BAD_IOC
 
     api_key = resolve_cli_key(args.api_key, os.environ)
     if not api_key:
@@ -447,7 +482,7 @@ def main(argv: 'list[str]') -> int:
         return ERR_AUTH
 
     try:
-        payload = run_workflow(args.mcp_url, api_key, args.workflow, ioc, args.timeout, args.verbose)
+        result = run_tool(args.mcp_url, api_key, args.workflow, ioc, args.timeout, args.verbose)
     except WhisperAuthError as exc:
         print(f'whisper-investigate: authentication failed — {exc}', file=sys.stderr)
         return ERR_AUTH
@@ -456,9 +491,9 @@ def main(argv: 'list[str]') -> int:
         return ERR_GENERAL
 
     report = (
-        render_json(payload, ioc, args.workflow)
+        render_json(result, ioc, args.workflow)
         if args.format == 'json'
-        else render_markdown(payload, ioc, args.workflow)
+        else render_markdown(result, ioc, args.workflow)
     )
     if args.out:
         try:
