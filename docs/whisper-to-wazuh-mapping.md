@@ -1,7 +1,7 @@
 # Whisper → Wazuh data & field mapping
 
-**Status:** shipped in **v1.0.0**, updated for **v1.3.0** (`schema_version` 1.1) · verified on
-**Wazuh 4.14.5** · resolves [#3](https://github.com/whisper-sec/whisper-wazuh/issues/3)
+**Status:** shipped in **v1.0.0**, updated for **v1.4.0** (`schema_version` 1.1) · verified on
+**Wazuh 4.14.12** · resolves [#3](https://github.com/whisper-sec/whisper-wazuh/issues/3)
 
 Wazuh has no STIX-native sink. This spec defines how results from the Whisper infrastructure
 graph are projected onto Wazuh's own data model — specifically, onto the **alert JSON** that
@@ -97,7 +97,8 @@ and (c) an idempotency / dedup strategy. All three are specified below.
 - **Direction:** alert **enrichment only** (Whisper → Wazuh). The threat-intel *feed* direction
   (Whisper → Wazuh, for detection) is post-MVP (§10, Pattern B).
 - **Indicator triggers:** **IPv4, IPv6, Domain**, extracted from alert fields (§9). IPs are
-  validated with stdlib `ipaddress`; **non-global IPs are skipped**.
+  validated with stdlib `ipaddress`; **non-global IPs are skipped**, and so are domain names that can
+  only be internal (§9).
 - **Added in v1.3.0:** file hash (SHA-256), CVE id and JA3 triggers, each active only for the
   trigger groups you choose, and an opt-in full URL lookup (§5.5, §9).
 - **ASN** is emitted as *context* inside IP enrichment — it is **not** a trigger.
@@ -191,13 +192,15 @@ Verified against `virustotal.py` / `maltiverse.py` @ v4.14.5:
   `argv[6]` = timeout (default `10`) · `argv[7]` = retries (default `3`) ·
   plus a literal trailing `> /dev/null 2>&1` argument when debug is off — **read args
   positionally, never rely on `argc`.** The `<options>` JSON (argv[5]) is the config channel for
-  `api_url`, `dedup_ttl`, `dedup_scope` (`endpoint` | `org` — §7.2), `extra_enrichments`
-  (a JSON list of opt-in Tier-2 features, default none — §12), `deadline` (the wall-clock budget
+  `api_url` (must be `https://`; `http://` only without a key or on loopback), `dedup_ttl`,
+  `dedup_scope` (`endpoint` | `org` — §7.2), `extra_enrichments`
+  (a JSON list of opt-in Tier-2 features, default none — §12), `exclude_domains` (a JSON list of
+  domains that are never sent, each with its subdomains, default none — §9.1), `deadline` (the wall-clock budget
   in seconds for the whole invocation, default `20`: integratord runs integrations serially, so
   every query and every IOC is bounded by it and a retry never sleeps past it) and `max_iocs`
   (the most IOCs enriched per alert, default `5`); resolution order: options → environment
   (`WHISPER_API_URL` / `WHISPER_DEDUP_TTL` / `WHISPER_DEDUP_SCOPE` / `WHISPER_EXTRA_ENRICHMENTS` /
-  `WHISPER_DEADLINE` / `WHISPER_MAX_IOCS`) → built-in default. Scripts live in `/var/ossec/integrations/`,
+  `WHISPER_EXCLUDE_DOMAINS` / `WHISPER_DEADLINE` / `WHISPER_MAX_IOCS`) → built-in default. Scripts live in `/var/ossec/integrations/`,
   perms `750`, owner `root:wazuh`.
 
 ### 2.4 How `data.whisper.*` lands in the indexer
@@ -651,7 +654,7 @@ reference: [`whisper_rules.xml`](../integrations/whisper/whisper_rules.xml).
 
 | Rule | Level | Fires on | Notes |
 |---|---|---|---|
-| `100500` | 0 | every enrichment event | Base classifier, no alert |
+| `100500` | 0 | every enrichment event | Base classifier, no alert. From v1.4.0 it also checks where the event comes from, see below |
 | `100501` | 12 | `known_bad` | VT-malicious parity |
 | `100505` | 14 | `known_bad` with level `CRITICAL` | Whisper-specific escalation |
 | `100502` | 7 | `suspicious` | Analyst-review band |
@@ -679,6 +682,12 @@ Two matching subtleties, both handled in the file:
   `type="pcre2">^…$`, so a future value can never false-match.
 - The field names carry **no `data.` prefix** (§2.2). Children omit `<decoded_as>` (only the base
   rule 100500 needs it), which matches the in-tree VT/maltiverse rule pattern.
+
+**Only the connector can raise these rules.** Any JSON log can carry `"integration":"custom-whisper"`,
+so the field proves nothing about the sender. From v1.4.0 rule 100500 also has a `<location>` that
+matches only the connector's own events: `custom-whisper` for an alert of the manager, and
+`(name) address->custom-whisper` for an alert of an agent. To test the rules with `wazuh-logtest`, pass
+that location: `-l custom-whisper`. An event from your own script needs its location added to the rule.
 
 The `whisper_enrichment` group and rule-id range `100500+` (native rules stay below 100000) matter
 for feedback-loop prevention (§8). The new rules also carry a group of their own: `whisper_c2` (100506),
@@ -787,8 +796,15 @@ Carried over from the sister connector's determinism work and issue #1 AC #4–7
 IOCs are pulled from **one maintained table** of dotted alert-field paths, each row carrying a
 type hint (drives the normaliser) and a status (`active` | `inactive`). IPs are validated with
 stdlib `ipaddress` and **non-global IPs are skipped**; `ip:port` / `[ipv6]:port` suffixes are
-stripped and **IPv4-mapped IPv6** (`::ffff:a.b.c.d`) is unwrapped to the embedded IPv4 before
-the guard. An IP arriving via a "domain" path is still treated as an IP.
+stripped, and an IPv4 address inside an IPv6 one (`::ffff:a.b.c.d`, and NAT64's `64:ff9b::a.b.c.d`)
+is unwrapped before the guard. An IP arriving via a "domain" path is still treated as an IP. From
+v1.4.0 multicast and site-local addresses count as non-global.
+
+**Domain names that can only be internal are skipped** with `skip reason=internal-domain` (v1.4.0),
+also as the host of a URL. These are the names under `.local`, `.localhost`, `.localdomain`,
+`.internal`, `.intranet`, `.private`, `.lan`, `.home`, `.corp`, `.arpa`, `.test`, `.example`, `.invalid`
+and `.onion`. Names covered by the `exclude_domains` option are skipped with
+`skip reason=excluded-domain`.
 
 > **Validated (issue #12 Q1, 2026-07-06)** against the live 4.14.5 dev stack, the
 > `wazuh-template.json` mappings, and the 4.14.5 rules/decoders source. Three starter-table
@@ -844,16 +860,20 @@ scope.
 
 | Type | Sent to `graph.whisper.online` | Not sent |
 |---|---|---|
-| `ipv4`, `ipv6` | The public IP address | Private, reserved and TEST-NET addresses |
-| `domain` | The domain name. With `"variants"`, also look-alike names generated from it | |
+| `ipv4`, `ipv6` | The public IP address | Private, link-local, multicast, reserved and TEST-NET addresses |
+| `domain` | The domain name. With `"variants"`, also look-alike names generated from it | Names that can only be internal (the list in §9), and domains in `exclude_domains` |
 | `hash` | The SHA-256 of the file | The file, its name and its path |
 | `cve` | The CVE id | The package, its version and the host |
 | `ja3` | The JA3 hash, as `ja3:<md5>` | The addresses and server name of the connection |
-| `url` (opt-in) | Scheme, host, port and path | User info, path parameters, query string and fragment |
+| `url` (opt-in) | Scheme, host, port and path | User info, path parameters, query string and fragment. Nothing when the host is an internal name or in `exclude_domains` |
 
 No type sends the alert, the log line, the agent name or the agent id. Each request also carries the
 connector's version in the `User-Agent` header, and your API key if one is set. A URL path can itself
 hold a secret, such as a reset token. That is why `url_lookup` is off by default.
+
+**An internal name under a public domain is sent**, because nothing marks it as internal. List your own
+domains in `exclude_domains` before you add a trigger group whose alerts carry them, such as Sysmon DNS
+queries. The key is sent over `https://` only, or to the manager itself.
 
 ---
 
@@ -1038,6 +1058,9 @@ auth code lives in `whisper_client.py`, which the connector and the CLI both imp
 An ASN can be written `AS60729` or `60729`. The CLI refuses an unknown slug, or an indicator the tool
 does not take, before it calls the server, and says what is valid.
 
+**Internal names.** The CLI looks up what the analyst typed, private addresses and internal names
+included. The skip list in §9 and `exclude_domains` apply to the automatic connector only.
+
 **Report.** The Markdown report is the server's own, followed by two sections from the CLI:
 
 - **Coverage** says how many steps returned data and how many were empty, truncated, failed or
@@ -1052,10 +1075,14 @@ and signals it returns. The note on actors in §5.4 applies there too.
 investigations it holds `markdown`, `coverage`, `complete` and `steps`, plus `truncations` when something
 was left out and `summary` where the server writes one (today only for `indicator`). The `derived` block of earlier versions is gone, so scripts that read it need a change.
 
+Reports quote text that others wrote, such as WHOIS records. From v1.4.0 the CLI replaces terminal control
+characters in everything it prints or writes to `--out`.
+
 **Config / auth.** `--api-key` (flag-first for a CLI) → `$WHISPER_API_KEY` → the key file;
-`--mcp-url` / `$WHISPER_MCP_URL` overrides the server and must be HTTPS; `--timeout` (default 90 s).
+`--mcp-url` / `$WHISPER_MCP_URL` overrides the server and must be HTTPS (or loopback); `--timeout` (default 90 s).
 Exit codes: 0 ok · 1 other failure · 2 bad arguments or unknown slug · 3 unrecognizable indicator, or
-one the tool does not take · 8 no key, or the key was refused. IOC detection reuses the connector's
+one the tool does not take · 8 no key, the key was refused, or the server address must not get the key
+(v1.4.0; exit code 1 before). IOC detection reuses the connector's
 `parse_ip`/`classify_domain` but **not** the `is_global` guard: an analyst may investigate a private
 address on purpose.
 
@@ -1087,7 +1114,7 @@ the live contract is:
   `ts, kind, qname, qtype, rcode, decision, source, answer, latency_ms, agent, peer, bytes_up,
   bytes_down, duration_ms, reason, client_src, packets_up, packets_down`.
 - **`ts` is epoch-MILLISECONDS** (int, e.g. `1784002495932`), not ISO.
-- **Rows carry only a bare `agent` id** (e.g. `a98874349306a52c8`) — **no `/128`, no fqdn**.
+- **Rows carry only a bare `agent` id** (e.g. `a0123456789abcdef`) — **no `/128`, no fqdn**.
   Address/fqdn resolve separately via `op:identity` (also columnar: `address,fqdn,ptr,state`),
   cached per poll; identity failures degrade to an id-only alert, never abort the poll.
 
@@ -1133,6 +1160,10 @@ busy-timeout, fail-open) suppresses the re-emit across the boundary and across p
 - **Scheduler:** a self-contained `<wodle name="command">` runs the poller every 60s with
   `ignore_output` (the poller writes only to the spool + its own log, never stdout, so the
   scheduler ingests no event of its own). A systemd timer is an equivalent alternative.
+- **User:** the wodle starts the poller as root. From v1.4.0 it continues as the owner of
+  `/var/ossec/var/whisper` (the `wazuh` user) before it opens any file, and stops when it cannot.
+- **Size:** from v1.4.0 the poller moves the spool to `<spool>.1` at 100 MiB and `whisper-logs.log` to
+  `whisper-logs.log.1` at 10 MiB, and keeps one old copy of each.
 
 ### 14.4 Field mapping (columnar record → `data.whisper_agent.*`)
 
@@ -1149,7 +1180,10 @@ analysisd would index a JSON `null` as the literal string `"null"`).
 `whisper_agent_rules.xml`, ids **100510–100549**, group `whisper,whisper_agent_activity,`
 (disjoint from the enrichment `whisper_enrichment` group and its 100500–100509 and 100550–100559
 bands). Base
-**100510** (level 0): `decoded_as json` + `integration ^whisper-logs$`. Children key on
+**100510** (level 0): `decoded_as json` + `integration ^whisper-logs$` + (from v1.4.0) a `<location>`
+that is the default spool path or `custom-whisper`, which the socket sink uses. **With another
+`WHISPER_LOGS_SPOOL`, change that `<location>` too**, or no alert is raised. To test these rules, pass
+the spool path to `wazuh-logtest -l`. Children key on
 `whisper_agent.kind`/`decision` (no `data.` prefix, pcre2-anchored): **100511** dns
 `decision=refused` → level 6 (policy block); **100512** dns `decision=allow` → level 3 (info;
 set level 0 to suppress the noise); **100513** conn → level 3; **100514** alloc → level 4;
@@ -1174,6 +1208,10 @@ it resolves at runtime only.
 
 ## Change log / provenance
 
+- **v1.12 (2026-12-23):** security hardening, shipped in v1.4.0. No field of the envelope changes. Rules
+  100500 and 100510 check the location of the event (§6, §14.5). Internal names, multicast and site-local
+  addresses are skipped, and `exclude_domains` is new (§2.3, §9). A key needs an `https://` URL (§2.3).
+  The poller runs as the `wazuh` user and limits the size of its files (§14.3).
 - **v1.11 (2026-12-23):** #73, #79 to #85, shipped in v1.3.0. `schema_version` is `1.1` (changed fields
   in §4.5). Verdict gates read the graph's coverage and per-listing categories (§6); the static feed
   table is gone. New `hash`, `cve`, `ja3` and `url` types (§5.5), `threat_context` (§5.4) and domain

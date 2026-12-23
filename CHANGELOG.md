@@ -5,6 +5,119 @@ All notable changes to whisper-wazuh. The format loosely follows
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-23
+
+Security release. It closes weaknesses that a security review found in the installer, the connector, the
+log source and the release files. **Four kinds of setup need a change before you upgrade.** No field of
+`data.whisper.*` changes.
+
+**Before you upgrade, check these four.** What to do is in
+[Upgrading](https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/installation.md#upgrading).
+
+1. **You use an API key and `api_url` (or `WHISPER_API_URL`) is a plain `http://` address on another
+   host.** Enrichment and the log source stop until you use an `https://` address. The old version sent
+   the key unencrypted, so replace the key as well.
+2. **Your indexer is on another host, and its certificate comes from a CA this manager does not know.**
+   The installer stops before it changes anything. Name the CA with `--indexer-ca <path>`. It also stops
+   when it would have to send the indexer password over plain `http://`.
+3. **Your own script or forwarder sends events in Whisper's format from its own location, or you changed
+   `WHISPER_LOGS_SPOOL`.** These events raise no Whisper alert until you add their location to rule 100500
+   or 100510.
+4. **Your `<options>` line in `ossec.conf` is not valid JSON.** Until now the connector ignored such a line
+   without a word. The installer now stops before it changes anything, and the connector stops with
+   `# Error: Invalid options` in `integrations.log`, because the line may name domains that must not be
+   sent.
+
+**After you upgrade:**
+
+- If you ever passed `--indexer-pass` on a command line, change that indexer password. `sudo` logs the
+  command, and a manager that monitors its own authentication log keeps it in an alert.
+- If you use `--logs`, re-run the installer with `--logs`. Installing the new `.deb` or `.rpm` alone does
+  not change a running manager.
+- Upgrade the manager itself to Wazuh 4.14.12 or later. Versions before 4.14.8 let an enrolled agent read
+  any file on the manager, including the Whisper key file (CVE-2026-74034). The flaw is in Wazuh, and
+  this release cannot fix it.
+
+### Security
+
+- **A JSON log can no longer imitate a Whisper alert.** Affects every install. Anyone who could write a line
+  to a monitored JSON log could raise a Whisper verdict about any address, or keep an alert about their own
+  event from appearing. The rules now accept Whisper events only from the connector and the log source.
+- **The API key is only sent over HTTPS**, or to the manager itself. Affects installs with a plain
+  `http://` `api_url`. There is no option to switch this off. Without a key, `http://` still works.
+- **The indexer password is only sent to a verified indexer.** Affects installs that used `--indexer-url`
+  with another host: the certificate was not checked, so someone on the network path could have read the
+  password. The installer and the uninstaller now verify it, with the CA the manager already uses for its
+  indexer when there is one.
+- **The indexer password can stay off the command line**, with the new `--indexer-pass-file`.
+  `--indexer-pass` still works and prints a warning.
+- **Internal names stay inside.** Affects installs that watch alerts with DNS names. Names that can only be
+  internal, such as `printer.local`, were sent to Whisper, and so were reverse lookups of private addresses,
+  although the documentation said that private addresses are not. They are now skipped, and so are multicast and
+  site-local addresses. For internal names under a public domain, see `exclude_domains` below.
+- **One unreadable character in a log line no longer stops the enrichment of that alert.** Affects every
+  install. An alert with text that is not valid UTF-8 was dropped, so its address was never looked up.
+- **The log source no longer runs as root.** Affects installs with `--logs`. The scheduler starts it as
+  root, and it now continues as the `wazuh` user before it opens any file.
+- **The installer no longer follows links that the `wazuh` user could prepare.** Affects every install, but
+  only when that account was already taken over: it could then make a run of the installer or uninstaller
+  change other files as root. Copies of `ossec.conf` now go to `/var/ossec/var/whisper-backup`, which only
+  root can read.
+- **The files in the release tarball belong to root.** Affects installs from the tarball that was unpacked
+  as root in a directory other users can enter. The files could then belong to an ordinary user of that
+  host, who could change `install.sh` before or after you ran it. Delete such a directory, and use the
+  files of this release for a later uninstall. The one-line installer and the packages are not affected.
+- **You can check who built a release file.** From this version, every file has a signed build attestation.
+  See [Check what you downloaded](https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/installation.md#check-what-you-downloaded).
+- **The one-line installer checks its download** against `SHA256SUMS` of the release and stops when it does
+  not match.
+- **`whisper-investigate` replaces terminal control characters** in everything it prints or writes. Reports
+  quote text that others wrote, such as WHOIS records.
+- **An answer from the API above 16 MiB is an error**, so a wrong or hostile `api_url` cannot use up the
+  manager's memory.
+
+### Changed
+
+- **Every failed lookup writes one `whisper: error class=…` line to `integrations.log`**, with debug off
+  too. Until now only a used-up query limit did.
+- **The recommended Wazuh version is 4.14.12 or later.** The bundle is verified on 4.14.12. The installer
+  prints a note on an older manager and continues.
+- `wazuh-logtest` needs `-l custom-whisper` to test the Whisper rules, because they check the location.
+- The installer stops, and changes nothing, when one of the files it installs is a symbolic link.
+- `WHISPER_WAZUH_URL` takes an `https://` address, a `file://` address or a path, and no longer plain
+  `http://`.
+- `whisper-investigate` returns exit code 8, no longer 1, when `--mcp-url` is an address that must not get
+  the key.
+- An alert counts as Whisper's own by its rule group `whisper_enrichment`, no longer by a field of the
+  event.
+- The log source keeps its files small on its own: the spool moves to `.1` at 100 MiB and
+  `whisper-logs.log` at 10 MiB, with one old copy of each. They used to grow without a limit.
+
+### Added
+
+- **`exclude_domains`**, a list of domains that are never sent to Whisper, each with its subdomains. Set it
+  before you watch alerts that carry your own names. Also as `WHISPER_EXCLUDE_DOMAINS`. See
+  [Internal domain names](https://github.com/whisper-sec/whisper-wazuh/blob/main/docs/installation.md#internal-domain-names).
+- The installer and the uninstaller have the options `--indexer-pass-file`, `--indexer-ca` and
+  `--indexer-insecure`.
+- `WHISPER_WAZUH_SHA256` for the one-line installer: the checksum the bundle must have, for example when it
+  comes from your own mirror (`WHISPER_WAZUH_URL`).
+
+### Fixed
+
+- **Repeated alerts are no longer looked up again each time** on a manager where the log source ran before
+  the first enrichment. It left the shared cache unwritable for the connector, which used up the query
+  limit. Running the installer again repairs such a manager.
+- **`uninstall.sh` no longer damages `ossec.conf`** when one of the two marker comments around the
+  integration block is missing. It stops and changes nothing. If the restart fails, it also puts
+  `ossec.conf` and the rules back.
+- **An IPv4 address that arrives in its NAT64 form** (`64:ff9b::…`) is looked up as that IPv4 address. It
+  used to be looked up as an unknown IPv6 address.
+- **Running the installer again keeps the `<options>`** of the integration block. It used to remove them, so
+  you had to add them again after each upgrade.
+- The documentation no longer shows v1.0.0 as the version to pin. Do not pin a version older than v1.3.0:
+  earlier ones can write the API key to `ossec.log`.
+
 ## [1.3.0] — 2026-12-23
 
 Repairs the on-demand CLI and enrichment without an API key, takes the verdict from the graph's own
@@ -226,7 +339,8 @@ interpreter); bring your own Whisper API key.
   [acceptance criteria](docs/mvp-acceptance-criteria.md), and a captured
   [scenario](docs/scenarios/01-tor-ip-enrichment.md).
 
-[Unreleased]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/whisper-sec/whisper-wazuh/compare/v1.2.0...v1.2.1

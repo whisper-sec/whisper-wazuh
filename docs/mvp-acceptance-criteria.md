@@ -2,7 +2,8 @@
 
 **Status:** met in **v1.0.0** — all criteria verified on **Wazuh 4.14.5** · resolves
 [#5](https://github.com/whisper-sec/whisper-wazuh/issues/5). The expectations that changed with
-**v1.3.0** (envelope 1.1) are updated below and listed in the change log at the end.
+**v1.3.0** (envelope 1.1) and **v1.4.0** (log lines, event location; verified on 4.14.12) are updated
+below and listed in the change log at the end.
 
 Defines what **done** means for the MVP connector: the functional acceptance criteria, the test
 case matrix, non-functional targets, and the demo/validation plan. Companion to the
@@ -47,10 +48,10 @@ Facts the suite must respect (verified on this stack):
 | `wazuh-control restart` ≈ **11–15 s** to alert-generating | budget 20 s after any config/rule change; prefer in-container restart over `docker restart` (30–90 s) |
 | integratord tails `alerts.json` **from EOF** | inject trigger events only **after** `Enabling integration for: 'custom-whisper'.` appears in `ossec.log`; alerts fired while the manager restarts are *permanently* skipped |
 | `ossec.conf` must stay `root:wazuh 660`; scripts `root:wazuh 750` | any tooling that rewrites these files must restore ownership/mode (a `root:root` conf **breaks the manager**) |
-| script debug output goes to `/var/ossec/logs/integrations.log` **only when** integratord debug is on | test runs enable it once: `docker exec wazuh-single-node-wazuh.manager-1 sh -c "echo 'integrator.debug=2' >> /var/ossec/etc/local_internal_options.conf"` then `wazuh-control restart` (a bare `echo >>` inside `docker exec` redirects on the **host** and silently does nothing) |
+| script debug output goes to `/var/ossec/logs/integrations.log` **only when** integratord debug is on; the `error` lines are written always (v1.4.0) | test runs enable it once: `docker exec wazuh-single-node-wazuh.manager-1 sh -c "echo 'integrator.debug=2' >> /var/ossec/etc/local_internal_options.conf"` then `wazuh-control restart` (a bare `echo >>` inside `docker exec` redirects on the **host** and silently does nothing) |
 | script argv (empirical) | `argv[1]`=alert tmp file (JSON, one line) · `argv[2]`=api_key · `argv[3]`=hook_url · `argv[4]`=`debug`/`''` · `argv[5]`=options tmp file/`''` · `argv[6]`=timeout (default `10`) · `argv[7]`=retries (default `3`) — read positionally, never rely on `argc` |
 | dedup cache lives at `/var/ossec/var/whisper/dedup.db` (SQLite, normative — mapping §7.5) | **reset between stateful TCs:** `docker exec wazuh-single-node-wazuh.manager-1 rm -f /var/ossec/var/whisper/dedup.db*` — the `*` also clears any `-journal` left by a crashed mid-write; TC-01/09/12/17 start from a clean cache |
-| config knobs `api_url`, `dedup_ttl`, `dedup_scope`, `deadline`, `max_iocs` resolve `<options>` JSON (argv[5]) → env (`WHISPER_API_URL`/`WHISPER_DEDUP_TTL`/`WHISPER_DEDUP_SCOPE`/`WHISPER_DEADLINE`/`WHISPER_MAX_IOCS`) → default (mapping §2.3) | required implementation knobs — TC-10/TC-13 are untestable without them (§5 item 6) |
+| config knobs `api_url`, `dedup_ttl`, `dedup_scope`, `deadline`, `max_iocs`, `exclude_domains` resolve `<options>` JSON (argv[5]) → env (`WHISPER_API_URL`/`WHISPER_DEDUP_TTL`/`WHISPER_DEDUP_SCOPE`/`WHISPER_DEADLINE`/`WHISPER_MAX_IOCS`/`WHISPER_EXCLUDE_DOMAINS`) → default (mapping §2.3) | required implementation knobs — TC-10/TC-13 are untestable without them (§5 item 6) |
 | the indexer template (`whisper-template.json`, legacy `_template/whisper` at order 1 — mapping §4.3) applies to **new indices only**, and `wazuh-alerts-4.x-*` roll daily | install the template **before** the first enrichment TC, then delete the current day's alerts index so it re-creates typed — else `risk_score` range queries (TC-20-family) silently hit `keyword` fields |
 
 ### 1.2 Sanity check (green path, before any TC)
@@ -99,7 +100,8 @@ verdicts follow the mapping spec §6 evidence rules — they are part of the con
 | `8.8.8.8` | IPv4 | On several threat feeds, but coverage `known-clean`, level INFO, `advisory: allowlist-vouched` (2026-12-23) | enrich → **`known_good`** (rule 100503, level 3) |
 | `google.com` | Domain | Popularity/Trust feeds only (tranco, cloudflare-radar); rich DNS/WHOIS/SPF/links | enrich → **`known_good`**; exercises every default mapping-§5.2 category. With `extra_enrichments: ["links"]` also the >1 M `LINKS_TO` truncation |
 | `2001:4860:4860::8888` | IPv6 | clean, graph-known | enrich → `known_good`/`unknown` per coverage; proves IPv6 parity |
-| `this-should-never-exist-12345.invalid` | Domain | guaranteed absent (reserved TLD) | enrich → **`unknown`**, `known:false` (rule 100504). RFC 5737 IPs are **not** reliable no-data seeds — Whisper has BGP/DNS coverage for them. |
+| `this-should-never-exist-12345.com` | Domain | not registered and not in the graph (2026-12-23) | enrich → **`unknown`**, `known:false` (rule 100504). A reserved name such as `.invalid` no longer works as this seed: from v1.4.0 it is skipped as an internal name. RFC 5737 IPs are **not** reliable no-data seeds — Whisper has BGP/DNS coverage for them. |
+| `printer.local` | Domain | can only be internal | **skipped**: no Whisper call and no enrichment alert (v1.4.0) |
 | `10.0.0.5`, `192.168.1.10` | IPv4 | private (RFC 1918) | **skipped** — no Whisper call, no enrichment alert |
 | `203.0.113.45` | IPv4 | TEST-NET-3 → `ipaddress.is_global == False` | **skipped** — ⚠ this is the current `make dev-agent-demo` IOC; see §5 item 2 |
 
@@ -121,21 +123,24 @@ below keys off those.
 missing → `Unable to enable integration for: 'custom-whisper'. File not found inside 'integrations'.`
 
 **Script log-line vocabulary** — *normative for the implementation*. The script must emit these
-grep-able lines to `/var/ossec/logs/integrations.log` (gated on `argv[4]=='debug'`, the
-`virustotal.py` convention); they are what the TCs below grep for:
+grep-able lines to `/var/ossec/logs/integrations.log`; they are what the TCs below grep for. The
+`error` lines are written always (from v1.4.0), and all others only when `argv[4]=='debug'`, the
+`virustotal.py` convention:
 
 | Line (grep token) | Emitted when |
 |---|---|
 | `whisper: invoke ioc=<v> type=<t> dedup_key=<k>` | every invocation that extracted an IOC |
-| `whisper: skip reason=non-global ioc=<v>` | public-IP guard fired |
+| `whisper: skip reason=non-global ioc=<v>` | public-IP guard fired. From v1.4.0 also for multicast and site-local addresses |
+| `whisper: skip reason=internal-domain ioc=<name>` | the name can only be internal, such as `printer.local` or a reverse lookup under `.arpa` (v1.4.0) |
+| `whisper: skip reason=excluded-domain ioc=<name>` | the name, or the host of the URL, is covered by `exclude_domains` (v1.4.0) |
 | `whisper: skip reason=dedup dedup_key=<k>` | dedup suppression — **no API call, no send** |
 | `whisper: skip reason=no-ioc` | filter-matched alert where **no** supported field path held any value (a path holding a non-IOC value is *present* and gets a debug line instead) |
 | `whisper: skip reason=unsupported-type field=<path>` | inactive path candidate ignored (`syscheck.path`) |
 | `whisper: skip reason=cve-solved ioc=<v>` | the vulnerability alert has status `Solved` (v1.3.0) |
-| `whisper: skip reason=self-alert` | input alert already carries `data.integration=custom-whisper` — loop guard #3 (defense in depth behind the filter + rule-group separation) |
+| `whisper: skip reason=self-alert` | the rule of the input alert is in the group `whisper_enrichment` — loop guard #3 (defense in depth behind the filter + rule-group separation). Up to v1.3.0 this was decided by `data.integration`, a field any JSON log can set |
 | `whisper: api url=<api_url> ms=<n>` | each Whisper HTTP call |
-| `whisper: error class=<auth\|transport\|query\|socket> detail=<…>` | failure taxonomy (opencti's classes + `socket` for analysisd-socket failures, #16) |
-| `whisper: error class=rate-limit detail=<…>` | the query limit is used up (HTTP 429, v1.3.0). Written once per run, **with debug off too** |
+| `whisper: error class=<auth\|transport\|query\|socket> detail=<…>` | one line per failed lookup, **with debug off too** (v1.4.0). Failure taxonomy: opencti's classes + `socket` for analysisd-socket failures (#16). `auth` also covers a key or `api_url` that must not be used, such as a key with a plain `http://` URL. `query` also covers an answer above 16 MiB |
+| `whisper: error class=rate-limit detail=<…>` | the query limit is used up (HTTP 429, v1.3.0). Written once per run |
 | `whisper: emit dedup_key=<k> payload_bytes=<n>` | datagram sent to the analysisd socket |
 
 **Domain trigger mechanism** (used by TC-02/03-fallback/06/15/22): raw syslog lines cannot yield
@@ -161,9 +166,9 @@ the expected alert and produce false failures.
 | TC-01 | Green path — threat IPv4 | **Reset dedup**, then sanity-check injection with `185.220.101.1` | Enrichment alert ≤60 s: `rule.id:"100502"` (level 7), `data.whisper.verdict:suspicious`, `asn.number > 0` (= 60729), `asn.org` set, `geo.country:"DE"`, `geo.city` a readable name and never `geoname:<digits>`, `threat_feed.{feeds[≥1],flags[],sources_count,first_seen,last_seen}`, `source_ref.rule_id:"5710"`, `dedup_key` set |
 | TC-02 | Green path — domain | Inject the pinned JSON domain event (§3 mechanism) with `google.com` | Enrichment alert: `type:domain`, `verdict:known_good`, `dns.{a[],aaaa[],ns[],mx[]}` non-empty, `whois.registrar` a readable name with `whois.registrar_id`, `whois.created` + `whois.age_days` set, `spf` object. `links` and `variants` are absent unless opted in |
 | TC-03 | Green path — IPv6 | Inject the §1.2 sshd line with `2001:4860:4860::8888` as the source | Enrichment alert: `type:ipv6`; same envelope as IPv4; `geo.city` from the graph's CITY, `geo.country` from the ASN (IPv6 has no `HAS_COUNTRY`). **Verify-once:** if the 4.14.5 sshd decoder does not capture an IPv6 `srcip`, route through the §3 JSON mechanism with an ip-hinted field instead |
-| TC-04 | Private IP skipped | Inject 5710 with `10.0.0.5` | `whisper: skip reason=non-global` line (immediate, load-independent); **no `whisper: api` line**; indexer `_count == 0` at **T+60 s** |
+| TC-04 | Private IP and internal name skipped | Inject 5710 with `10.0.0.5`, then the §3 JSON domain event with `printer.local` | `whisper: skip reason=non-global` line, then `whisper: skip reason=internal-domain` (immediate, load-independent); **no `whisper: api` line**; indexer `_count == 0` at **T+60 s** |
 | TC-05 | TEST-NET IP skipped | Inject with `203.0.113.45` | Same as TC-04 — documents that the stock `dev-agent-demo` IOC does **not** enrich (public-IP guard, `is_global == False`) |
-| TC-06 | No-data seed | Inject the §3 JSON domain event with `this-should-never-exist-12345.invalid` | Enrichment alert `rule.id:"100504"` (level 3): `known:false`, `verdict:unknown`, no `graph_node_id`; text "Whisper: no threat verdict for …"; **no crash**. *Note: this pins mapping §11 Q8 as level 3 (alert, not suppress) — amending Q8 later means amending this TC and TC-16* |
+| TC-06 | No-data seed | Inject the §3 JSON domain event with `this-should-never-exist-12345.com` | Enrichment alert `rule.id:"100504"` (level 3): `known:false`, `verdict:unknown`, no `graph_node_id`; text "Whisper: no threat verdict for …"; **no crash**. *Note: this pins mapping §11 Q8 as level 3 (alert, not suppress) — amending Q8 later means amending this TC and TC-16* |
 | TC-07 | Known-good | Inject with `8.8.8.8` | `known_good` (rule 100503), with `advisory:allowlist-vouched`, `coverage.data_coverage:known-clean` and `asn.number:15169`. The IP is on several threat lists. They stay visible in `threat_feed.*`, but the graph has weighed them and answers `known-clean`, which decides the verdict (§6 gate 2). *(Up to v1.2.2 the same listings produced `suspicious`.)* If the live graph stops answering `known-clean`, re-pin the seed |
 | TC-08 | Evidence-based verdict | Compare TC-01 vs TC-07 artifacts | Two concrete cross-artifact assertions: TC-01 has `level:MEDIUM` or higher yet `verdict:suspicious` (not `known_bad`); TC-07 has `threat_feed.sources_count ≥ 1` yet `verdict:known_good`. The design property "verdict is never a score copy" is code-review-verified (scope AC#3) |
 | TC-09 | Dedup within TTL | **Reset dedup**, fire the TC-01 injection **twice**, 10 s apart | Run 1: `invoke` + `api` + `emit` lines. Run 2: `invoke` + `whisper: skip reason=dedup` — **no `api` line, no `emit` line**. Indexer `_count == 1` at T+60 s (scope AC#8) |
@@ -173,7 +178,7 @@ the expected alert and produce false failures.
 | TC-13 | Whisper API unreachable | Set `<options>{"api_url":"https://localhost:1/"}` (§1.1 knob), restart, inject | The whole invocation is bounded by the per-alert `deadline` (default 20 s): every request's timeout and retry backoff shrink to what is left, a SIGALRM hard ceiling at deadline + 1 s backs that up if a socket operation itself stalls, and remaining IOCs log `skip reason=deadline`; `whisper: error class=transport` line (auth ≠ transport ≠ query); no enrichment alert; no integratord hang. Measured live (2026-09-09, two-IOC alert, README defaults): blackholed API 22.0 s, 429 + `Retry-After: 60` 17.5 s |
 | TC-14 | Degraded scoring (`available:false`) | **Unit tier:** feed fixture `tests/fixtures/explain_unavailable.json` (`available:false` + `retryAfter`) through the verdict/envelope builder (pytest + `responses`) | Built payload has `available:false`, `verdict:unknown`; backoff honours `retryAfter`. Degraded-but-answering ≠ unreachable (TC-13). Live reproduction not required |
 | TC-15 | Payload guard | Uses the TC-02 event (`google.com`, >1 M links) with `extra_enrichments: ["links"]`, because links are opt-in from v1.3.0 | Enrichment alert present **and** no `Exit status was:` line (an `errno 90` overflow would crash the send); `len(links.inbound[]/outbound[]) ≤` documented cap; `*_total` present; `truncated:true`; `whisper: emit … payload_bytes=<n>` with `n < 61440` (scope AC#7) |
-| TC-16 | Rules render all verdicts | **After install.sh**, run one `wazuh-logtest` invocation per event (verified stdin mode), e.g. `printf '%s\n' '{"integration":"custom-whisper","whisper":{"verdict":"known_bad","level":"CRITICAL","ioc":"x"}}' \| docker exec -i wazuh-single-node-wazuh.manager-1 /var/ossec/bin/wazuh-logtest` — 11 events: the four verdicts (known_bad with CRITICAL), a TLS family with and without a name, a domain aged 29 and 30 days, a threat actor, and a CVE with and without known exploitation | Pass grep per event: Phase 3 shows the expected rule id and `**Alert to be generated.` — 100505→14, 100502→7, 100503→3, 100504→3, 100506→7, 100507→8, 100508→12, 100550→12, 100551→3. An unnamed family and a domain aged 30 days stay on 100504. **Scope:** 100501 is the parent of 100505 and is seen live with a known-bad hash. **Caveat:** logtest loads rules fresh from disk — a pass does *not* prove live analysisd has them; TC-01 covers live |
+| TC-16 | Rules render all verdicts | **After install.sh**, run one `wazuh-logtest` invocation per event (verified stdin mode), e.g. `printf '%s\n' '{"integration":"custom-whisper","whisper":{"verdict":"known_bad","level":"CRITICAL","ioc":"x"}}' \| docker exec -i wazuh-single-node-wazuh.manager-1 /var/ossec/bin/wazuh-logtest -l custom-whisper` (the location is required from v1.4.0: the rules accept a Whisper event only from the connector) — 11 events: the four verdicts (known_bad with CRITICAL), a TLS family with and without a name, a domain aged 29 and 30 days, a threat actor, and a CVE with and without known exploitation | Pass grep per event: Phase 3 shows the expected rule id and `**Alert to be generated.` — 100505→14, 100502→7, 100503→3, 100504→3, 100506→7, 100507→8, 100508→12, 100550→12, 100551→3. An unnamed family and a domain aged 30 days stay on 100504. The same events without `-l` match no Whisper rule. **Scope:** 100501 is the parent of 100505 and is seen live with a known-bad hash. **Caveat:** logtest loads rules fresh from disk — a pass does *not* prove live analysisd has them; TC-01 covers live |
 | TC-17 | Determinism / stable structure | Run TC-01, **reset dedup**, run again; diff the two `data.whisper` objects | Identical key set and types (values may drift with the live graph); truncated lists always carry totals; `unmapped_summary` populated when data was dropped (scope AC#6) |
 | TC-18 | install.sh end-to-end | Fresh manager (`make dev-reset` + up), run `install.sh` | Files land with `root:wazuh 750`; `ossec.conf` patched **and still `root:wazuh 660`**; restart OK; sanity check §1.2 passes (scope AC#9) |
 | TC-19 | Secrets handling | Scan repo + `ossec.conf` for the key-format regex (real keys are UUID-shaped, e.g. `[0-9a-f]{8}-[0-9a-f]{4}-…`); the shipped placeholder literal is `WHISPER_API_KEY_PLACEHOLDER`. During an injection, sample `/proc/<pid>/cmdline` of the running script in a tight loop | No regex hit anywhere in repo/conf; key resolves env → `/var/ossec/etc/whisper.key` (`640 root:wazuh`) → argv. **Note:** if `<api_key>` *is* set in `ossec.conf`, integratord passes it as `argv[2]` and it **will** appear in the process cmdline — which is exactly why the recommended tiers leave it as the placeholder; cmdline sampling must show only empty/placeholder (scope AC#10) |
@@ -307,6 +312,10 @@ Signed off with the v1.0.0 release (QA on a fresh Wazuh 4.14.5 stack):
 
 ## Change log / provenance
 
+- **v1.4 (2026-12-23):** expectations aligned with connector v1.4.0. `error` lines are written with debug
+  off. New skip reasons `internal-domain` and `excluded-domain`, and `self-alert` is decided by the rule
+  group. TC-04 covers an internal name, TC-06 has a new seed because reserved names are skipped now, and
+  TC-16 passes the connector's location to `wazuh-logtest`.
 - **v1.3 (2026-12-23):** expectations aligned with connector v1.3.0 (envelope 1.1). Seeds re-pinned.
   TC-07 is a plain `known_good`, TC-15 needs the `links` opt-in, TC-22 covers file paths only because
   hashes are now looked up. The vocabulary adds `skip reason=cve-solved` and the `rate-limit` error
